@@ -13,7 +13,7 @@ def attention(
     kT = k.transpose(2, 3)
     scores = torch.matmul(q, kT) / math.sqrt(dk)
     if mask is not None:
-        scores = scores.masked_fill(mask, -1e9)
+        scores = scores.masked_fill(mask, float("-inf"))
     attention_weights = torch.softmax(scores, dim=-1)
     if dropout is not None:
         attention_weights = dropout(attention_weights)

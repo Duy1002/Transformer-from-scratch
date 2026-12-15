@@ -57,17 +57,20 @@ def beamSearchDecode(
                 for val, idx in zip(topVal[0], topIdx[0]):
                     newScore = score + val.item()
                     nextId = idx.item()
-                    if nextId == tokenizer.EOS_ID:
-                        completed.append((newScore, seq[1:]))
-                    else:
-                        cand.append((newScore, seq + [nextId]))
+                    cand.append((newScore, seq + [nextId]))
+            cand.sort(reverse=True)
+            beams = []
+            for i in range(len(cand)):
+                score, seq = cand[i]
+                if seq[-1] == tokenizer.EOS_ID:
+                    if i < beamSize and len(seq) > 2:
+                        completed.append((score, seq[1:-1]))
+                else:
+                    beams.append((score, seq))
+                    if len(beams) >= beamSize:
+                        break
             if len(completed) >= beamSize:
                 break
-            cand.sort(reverse=True)
-            if len(cand) < beamSize:
-                beams = cand
-            else:
-                beams = cand[:beamSize]
         if len(completed) > 0:
             best = max(completed, key=lambda x: x[0] / max(len(x[1]), 1)**alpha)
             return tokenizer.decode(best[1])

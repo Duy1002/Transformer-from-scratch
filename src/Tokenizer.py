@@ -122,9 +122,12 @@ class Tokenizer:
     def decode(self, tokens: list) -> str:
         text = ""
         for i in tokens:
-            text += self.vocab[i]
             if i < len(self.specialTokens) and i != self.UNK_ID:
-                text += " "
+                if len(text) > 0 and text[-1] != " ":
+                    text += " "
+                text += self.vocab[i] + " "
+            else:
+                text += self.vocab[i]
         return text.strip()
 
     def save(self, fileDir: str):
