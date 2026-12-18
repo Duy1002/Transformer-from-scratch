@@ -1,0 +1,872 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage{float}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{placeins}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\emergencystretch=1.5em
+
+\begin{document}
+
+\title{From-Scratch Transformers and Pretrained LLM Fine-Tuning for Text-to-Triples Knowledge Graph Construction on WebNLG+ 2020: An Empirical Study}
+
+% TODO: Fill in actual team member names, student IDs, and university emails
+\author{
+\IEEEauthorblockN{Nguyen Tuong Duy (24021450) \quad Pham Minh Duc (24021418)}
+}
+
+\maketitle
+
+\begin{abstract}
+We present an empirical study of Text-to-Triples Knowledge Graph (KG) construction on English WebNLG+ 2020 (35,426 train, 4,464 dev, 2,155 test texts across 745 unique RDF sets forming 116 triple-sharing connected components, 45.9\% unseen-domain). Track~1 compares a 51.8M-parameter scratch Post-LN Transformer against Pre-LN under a fixed Noam schedule. Track~2 evaluates Qwen2.5-1.5B-Instruct (zero-shot, 3-shot kNN, LoRA SFT, DPO, ES, Held-out SFT) alongside full-fine-tuned T5-base (220M). On NVIDIA L4/A100, Pre-LN outperforms Post-LN at 20 epochs (0.2676 vs.\ 0.2076 Beam Micro-F1), while Track~2 pretraining adaptation achieves much larger gains. Paired A100 bootstrap resolves our central comparison: reproduced Qwen LoRA SFT Beam (0.5040, 745-RDF CI [0.4739, 0.5350]; original SFT 0.5277 due to \emph{Artist} instability) and T5-base Beam (0.5150) are statistically indistinguishable ($\Delta = +0.0111$, 745-RDF CI [$-0.0085, +0.0314$]; 116-Component [$-0.0568, +0.0808$]). At Greedy, T5-base reaches 0.5014 vs.\ kNN-3 0.3914 and exceeds Qwen SFT by $+0.0485$ under 745-RDF (crossing zero under 116-Component [$-0.0274, +0.1211$]). Post-SFT DPO (0.5307), ES (0.5312), and Held-out (-0.0261) remain unresolved or degrade accuracy; Zero-Shot Improved ES reaches 0.2269 Greedy (at most $\sim$44\% from format validity). Entity misses rival predicates (59.3\% \emph{Scientist}, 74.3\% \emph{Musical\-Work} vs.\ 71.0\% predicate-involved on \emph{Film}; \emph{Ent-Oracle (Strip-Par)} 0.4691 on \emph{Musical\-Work}), and $k \ge 3$ utterance consensus lifts T5-base KG precision from 0.2212 to 0.5420 (vs.\ 0.4945 at RDF-set $k_{\text{set}} \ge 3$).
+\end{abstract}
+
+\begin{IEEEkeywords}
+Knowledge Graph Construction, Text-to-Triples, Transformer, Pre-LN, LoRA SFT, Direct Preference Optimization, Evolution Strategies, WebNLG+ 2020.
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Knowledge Graphs (KGs) organize world facts as directed, edge-labeled graphs $\mathcal{G} = (\mathcal{V}, \mathcal{E})$ whose edges correspond to relational triples $(s, p, o)$, powering downstream retrieval-augmented generation, semantic search, and structured question answering. Constructing KGs manually is labor-intensive and brittle as domains evolve, motivating automated Text-to-Triples systems capable of reading multi-sentence English passages, resolving entity co-references, identifying domain-canonical predicates, and normalizing literals before deduplicating and merging extracted triples across documents. Throughout this empirical study, our seven experimental branches address a scoped unifying thesis: \emph{within our tested hyperparameter and compute budgets, pretrained seq2seq/LLM adaptation yields substantially larger gains than architectural normalization or single-seed post-SFT alignment, whereas entity and literal fidelity rivals unseen predicates as an unseen-domain error bottleneck}.
+
+Formulating Text-to-Triples as end-to-end sequence-to-sequence generation unifies entity extraction and relation prediction into a single conditional probability distribution $P(\mathcal{T} \mid X)$, avoiding error cascades inherent in multi-stage named entity recognition (NER) and relation classification pipelines. Nevertheless, strict KG construction on WebNLG+ 2020~\cite{ferreira2020} poses severe empirical challenges:
+\begin{enumerate}
+    \item \emph{Strict Full-Triple Evaluation:} Predicted sets are evaluated under exact, case-sensitive slot-level matching across all three elements (subject, predicate, object) after deduplication and order-invariant set comparison. A single predicate alias, casing difference, or unstated disambiguation suffix scores zero.
+    \item \emph{Optimization Depth vs.\ Data Scarcity (From Scratch):} Deep 6-layer Post-LN Transformers trained from scratch (35,426 pairs) suffer from severe top-to-bottom decoder gradient imbalance at initialization and struggle with rare open-vocabulary entities.
+    \item \emph{Domain and Schema Distribution Shift:} Nearly half ($990 / 2,155 = 45.9\%$) of the WebNLG+ 2020 test split comes from three unseen DBpedia categories (\emph{Film}, \emph{Musical\-Work}, \emph{Scientist}) featuring unseen predicates and Wikipedia disambiguation suffixes largely absent from the training and validation splits.
+\end{enumerate}
+
+To study these behaviors systematically, we evaluate two parallel tracks alongside architectural and fine-tuning ablations:
+\begin{itemize}
+    \item \textbf{Track 1 (Transformer from Scratch):} A pure-PyTorch Encoder--Decoder Transformer Base (\textbf{Post-LN} baseline) and a modular \textbf{Pre-LN} variant, paired with a train-only BPE tokenizer (5,000 tokens), deterministic FSM parser, rank-gated Beam Search, and measured initialization gradient norms across depth.
+    \item \textbf{Track 2 (Pretrained LLM $< 3$B \& Baselines):} Parameter-efficient LoRA SFT of Qwen/Qwen2.5-1.5B-Instruct (1.54B parameters) with answer-only masking, evaluated alongside zero-shot prompting, TF-IDF 3-shot kNN retrieval~\cite{liu2022}, a full-fine-tuned T5-base (220M) seq2seq baseline~\cite{raffel2020}, On-Policy DPO, both post-SFT and bundled Zero-Shot Improved Antithetic ES~\cite{qiu2025} with unbiased stochastic rounding~\cite{gupta2015}, a 2-Stage Held-out-Category Dev Set protocol, and corpus-level KG aggregation with consensus filtering.
+\end{itemize}
+
+\section{Related Work}
+
+\textbf{Text-to-Triples and WebNLG+ 2020:} Sequence-to-sequence models eliminate pipeline error propagation by serializing graph triples into target token strings, including pretrained encoder--decoder baselines evaluated on WebNLG+ 2020~\cite{ferreira2020}, plan-and-pretrain graph-to-text generators~\cite{guo2020}, and REBEL~\cite{cabot2021}. The WebNLG+ 2020 shared task~\cite{ferreira2020} standardized bidirectional graph-to-text and text-to-graph semantic parsing across 16 seen DBpedia categories and 3 unseen test categories (\emph{Film}, \emph{Musical\-Work}, \emph{Scientist}), exposing severe cross-domain schema shift. Constrained autoregressive generation frameworks such as GENRE~\cite{decao2021} address unseen schema and entity-canonicalization mismatches via prefix-tree constraints over valid identifiers.
+
+\textbf{Transformers and Layer Normalization Placement:} Vaswani et al.~\cite{vaswani2017} introduced the Encoder--Decoder Transformer based solely on scaled dot-product self-attention and cross-attention, trained with label smoothing~\cite{szegedy2016} and the Noam warmup schedule. Xiong et al.~\cite{xiong2020} proved under mean-field assumptions that placing Layer Normalization \emph{after} residual addition (\textbf{Post-LN}) yields $O(d\sqrt{\ln d})$ top-layer initialization gradients independent of depth $L$ that decay exponentially toward lower layers, making warmup-free optimization unstable (though empirically our Post-LN encoder shows milder $L6/L1 = 1.29$ than our decoder's $5.73\times$). Placing LayerNorm \emph{inside} each residual branch (\textbf{Pre-LN}) alongside a final LayerNorm scales output gradients by $O(d\sqrt{\ln d / L})$ and avoids exponential bottom-layer decay.
+
+\textbf{Pretrained LLMs, LoRA, DPO, and Evolution Strategies:} Modern decoder-only LLMs (1B--3B parameters) employ byte-level BPE tokenization~\cite{radford2019,qwen2024} derived from subword BPE~\cite{sennrich2016}, providing lossless UTF-8 coverage for Low-Rank Adaptation (\textbf{LoRA})~\cite{hu2022}. Beyond likelihood training, \textbf{Direct Preference Optimization (DPO)}~\cite{rafailov2023} aligns policies from preference pairs without an explicit reward model. Alternatively, Qiu et al.~\cite{qiu2025} proposed gradient-free \textbf{Antithetic Evolution Strategies (ES)} with seed replay to optimize full LLM parameters against verifiable rewards via Common Random Numbers.
+
+\section{Methodology}
+
+\subsection{Problem Formulation, FSM Parser, Metrics, and KG Merge}
+
+Given an English input text $X$, the system predicts a finite set of factual triples $\hat{\mathcal{T}}_i = \{(s_1, p_1, o_1), \dots, (s_m, p_m, o_m)\}$ matching the ground-truth set $\mathcal{T}_i^*$. Raw inputs and targets undergo minimal canonical cleanup (replacing underscores with spaces, stripping double quotes, and collapsing redundant whitespace). Target triple sets are linearized into a single structured line using explicit delimiter tags:
+\begin{equation}
+\begin{aligned}
+Y &= \texttt{<subject> } s_1 \texttt{ <predicate> } p_1 \texttt{ <object> } o_1 \\
+  &\quad \cdots \; \texttt{<subject> } s_K \texttt{ <predicate> } p_K \texttt{ <object> } o_K
+\end{aligned}
+\end{equation}
+
+At inference time, generated text is parsed back into a deduplicated set of triples via a deterministic \textbf{4-state Finite-State Machine (FSM)} parser transitioning across states $\{N, S, P, O\}$:
+\begin{itemize}
+    \item $N$ (initial): requires \texttt{<subject>} to enter state $S$; any other token marks the parse invalid.
+    \item $S$: accumulates subject tokens until \texttt{<predicate>} (requires non-empty subject) $\rightarrow$ state $P$.
+    \item $P$: accumulates predicate tokens until \texttt{<object>} (requires non-empty predicate) $\rightarrow$ state $O$.
+    \item $O$: accumulates object tokens until the next \texttt{<subject>} (committing $(s, p, o)$ and entering $S$) or end-of-sequence (committing final $(s, p, o)$). Ending outside $O$ or with an empty slot flags an invalid parse.
+\end{itemize}
+
+\noindent\textbf{Formal Evaluation Metrics:} For sample $i \in \{1, \dots, N\}$ ($N = 2,155$), let $\hat{\mathcal{T}}_i$ be the parsed set of triples under exact, \textbf{case-sensitive} string matching (no casefolding or Unicode normalization is applied during primary scoring). Every sequence---including unparseable outputs (flagged as invalid), which retain any valid triples committed prior to the syntax error and otherwise yield $\emptyset$---is retained in the evaluation denominator $N$. Defining per-sample counts $\mathrm{TP}_i = |\hat{\mathcal{T}}_i \cap \mathcal{T}_i^*|$, $\mathrm{FP}_i = |\hat{\mathcal{T}}_i \setminus \mathcal{T}_i^*|$, and $\mathrm{FN}_i = |\mathcal{T}_i^* \setminus \hat{\mathcal{T}}_i|$, we compute:
+\begin{equation}
+\begin{aligned}
+P_\mu &= \frac{\sum_i \mathrm{TP}_i}{\sum_i (\mathrm{TP}_i + \mathrm{FP}_i)}, &
+R_\mu &= \frac{\sum_i \mathrm{TP}_i}{\sum_i (\mathrm{TP}_i + \mathrm{FN}_i)}, \\
+F_{1,\mu} &= \frac{2 P_\mu R_\mu}{P_\mu + R_\mu}, &
+F_{1,M} &= \frac{1}{N} \sum_{i=1}^{N} \frac{2\,\mathrm{TP}_i}{2\,\mathrm{TP}_i + \mathrm{FP}_i + \mathrm{FN}_i},
+\end{aligned}
+\end{equation}
+\begin{equation}
+\begin{aligned}
+\mathrm{Acc}_{\text{exact}} &= \frac{1}{N} \sum_{i=1}^{N} \mathbb{I}[\hat{\mathcal{T}}_i = \mathcal{T}_i^*], &
+\mathrm{Rate}_{\text{unp}} &= \frac{1}{N} \sum_{i=1}^{N} \mathbb{I}[\neg\,\mathrm{Valid}_i].
+\end{aligned}
+\end{equation}
+Note that in WebNLG+ 2020, when a triple literal contains Unicode minus (\texttt{U+2212}) rather than ASCII hyphen, exact-match penalizes any difference between surface forms. Each unique RDF triple set is defined as the canonically sorted, order-invariant tuple $\mathrm{sort}(\mathcal{T}_i^*)$ of ground-truth triples; across the $2,155$ test texts, cluster sizes over the $745$ unique sets range from $1$ to $9$ (median $3.0$, mean $2.89$, $95$th percentile $3.0$: $644$ sets of size $3$, $77$ of size $2$, $14$ of size $1$, $4$ of size $4$, $5$ of size $6$, and $1$ of size $9$). Crucially, these 745 RDF sets are themselves non-independent: across the 604 unique gold test edges, each edge appears in \textbf{3.93 RDF sets on average} (max 19), grouping the 745 RDF sets into only \textbf{116 triple-sharing connected components} (largest component: 99 texts). Consequently, our 2,000-resample 745-RDF-clustered bootstrap 95\% confidence intervals~\cite{efron1993} remain anti-conservative relative to connected-component clustering. To isolate format, schema, entity, and memorization effects, we also define five diagnostic metrics, two counterfactual oracle bounds, and an ordered FN taxonomy on archived JSONL predictions:
+\begin{itemize}
+    \item \emph{Norm:} $F_{1,\mu}$ after casefolding, NFKC Unicode normalization, mapping \texttt{U+2212} to ASCII hyphen, and collapsing whitespace.
+    \item \emph{Strip-Par:} $F_{1,\mu}$ after additionally stripping trailing Wikipedia disambiguation suffixes \texttt{(...)} from subjects and objects.
+    \item \emph{No-Pred:} entity-pair $F_{1,\mu}$ over normalized $(s, o)$ pairs after dropping predicates $p$.
+    \item \emph{Seen-Trip / Nov-Trip:} gold-partitioned recall evaluating predicted sets against gold triples that appear verbatim in training (\emph{Seen-Trip}) versus triples absent from training (\emph{Nov-Trip}).
+    \item \emph{Counterfactual Oracles:} \emph{Pred-Oracle} performs greedy 1-to-1 predicate substitution on any predicted triple whose normalized $(\hat{s}, \hat{o})$ matches an unmatched gold triple $(s^*, o^*)$ (equivalent to normalized entity-pair F1), whereas \emph{Ent-Oracle} performs greedy 1-to-1 entity-pair substitution whenever an unmatched predicted triple shares exact predicate $\hat{p} = p^*$ (equivalent to predicate-only F1, which is inherently looser because predicates repeat frequently and silently grants DBpedia parenthetical conventions unless combined with \emph{Strip-Par}).
+    \item \emph{Ordered FN Error Taxonomy:} On 100 random test texts per unseen domain ($\approx 35$ RDF sets, without CIs or human $\kappa$ calibration), each missed gold triple $(s^*, p^*, o^*) \notin \hat{\mathcal{T}}_i$ is assigned to the first matching rule: (1) \emph{Norm/Case/Unit mismatch} (matches under \emph{Norm}); (2) \emph{Missing Paren} (matches under \emph{Norm+Strip-Par}); (3) \emph{Unseen Pred Alias} (normalized $(s^*, o^*)$ predicted, $p^* \notin \mathcal{P}_{\text{train}}$); (4) \emph{Seen Pred Conf.} (normalized $(s^*, o^*)$ predicted, $p^* \in \mathcal{P}_{\text{train}}$); (5) \emph{Unseen Pred + Ent} (otherwise, $p^* \notin \mathcal{P}_{\text{train}}$); and (6) \emph{Entity Bound/Miss} (otherwise, $p^* \in \mathcal{P}_{\text{train}}$).
+\end{itemize}
+For corpus-level \textbf{KG aggregation}, $\bigcup_{i=1}^N \hat{\mathcal{T}}_i$ is formed by exact string deduplication into unique directed edges $(s, p, o)$ and evaluated against $\bigcup_{i=1}^N \mathcal{T}_i^*$.
+
+\subsection{Part 1: Encoder--Decoder Transformer Base from Scratch (Post-LN) and Pre-LN}
+
+\subsubsection{Train-Only BPE Tokenizer}
+We construct a character-seeded BPE tokenizer~\cite{sennrich2016} (vocabulary size 5,000) trained \textbf{exclusively on the training split} (both English texts and linearized triple strings) so no validation or test vocabulary leaks into subword merges. Seven reserved special tokens are pinned to indices 0--6: \texttt{<pad>} (0), \texttt{<unk>} (1), \texttt{<bos>} (2), \texttt{<eos>} (3), \texttt{<subject>} (4), \texttt{<predicate>} (5), and \texttt{<object>} (6). During decoding back to text, spaces are inserted cleanly around delimiter tokens whenever adjacent subwords lack trailing whitespace, ensuring exact FSM tokenization.
+
+\subsubsection{Core Transformer Base Architecture (Post-LN Baseline)}
+Built from elementary PyTorch linear, embedding, and parameter primitives without high-level Transformer layer modules, the baseline follows Vaswani et al.~\cite{vaswani2017}: $N = 6$ encoder and decoder blocks, hidden dimension $d_{\text{model}} = 512$, $h = 8$ attention heads ($d_k = d_v = 64$), feed-forward inner dimension $d_{\text{ff}} = 2048$, dropout $p = 0.1$, and LayerNorm stability constant $\epsilon = 10^{-6}$, totaling \textbf{51,823,496} trainable parameters (maximum decode length 200, positional buffer 5,000). Fig.~\ref{fig:transformer_arch} illustrates the overall Encoder--Decoder architecture.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.78\linewidth]{fig_transformer_arch.png}
+    \caption{The Transformer Encoder--Decoder model architecture implemented from scratch, reproduced from Vaswani et al.~\cite{vaswani2017}.}
+    \label{fig:transformer_arch}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.92\linewidth]{fig_attention_mechanisms.png}
+    \caption{Scaled Dot-Product Attention (left) and Multi-Head Attention (right), reproduced from Vaswani et al.~\cite{vaswani2017}.}
+    \label{fig:attention}
+\end{figure}
+
+\noindent\textbf{Embeddings and Sinusoidal Positional Encoding:} Input and target token embeddings are scaled by $\sqrt{d_{\text{model}}}$ and summed with fixed sinusoidal signals before dropout ($p = 0.1$):
+\begin{equation}
+E(x) = \mathrm{Dropout}\!\left(\sqrt{d_{\text{model}}}\,\mathrm{Emb}(x) + \mathrm{PE}_{[0:T]}\right)
+\end{equation}
+\begin{equation}
+\begin{aligned}
+\mathrm{PE}_{(pos, 2i)} &= \sin\!\left(\frac{pos}{10000^{2i / d_{\text{model}}}}\right), \\
+\mathrm{PE}_{(pos, 2i+1)} &= \cos\!\left(\frac{pos}{10000^{2i / d_{\text{model}}}}\right)
+\end{aligned}
+\end{equation}
+
+\noindent\textbf{Scaled Dot-Product and Multi-Head Attention:} Projecting queries, keys, and values into $h = 8$ parallel heads ($d_k = 64$), as depicted in Fig.~\ref{fig:attention}:
+\begin{equation}
+\mathrm{Attention}(Q, K, V) = \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}} + M\right)V
+\end{equation}
+\begin{equation}
+\begin{aligned}
+\mathrm{MultiHead}(Q, K, V) &= \mathrm{Concat}(\mathrm{head}_1, \dots, \mathrm{head}_h)W^O, \\
+\text{where}\quad \mathrm{head}_j &= \mathrm{Attention}(QW_j^Q, KW_j^K, VW_j^V)
+\end{aligned}
+\end{equation}
+Masked entries receive $-\infty$ before softmax. Encoder self-attention uses source padding masks $M_{\text{src}}$; decoder self-attention combines target padding and upper-triangular causal look-ahead masks ($M_{\text{pad}} \lor M_{\text{causal}}$); cross-attention attends from decoder queries to encoder outputs under $M_{\text{src}}$.
+
+\noindent\textbf{Position-Wise FFN and Layer Normalization:} With $\epsilon = 10^{-6}$ for numerical stability, each sub-layer applies:
+\begin{equation}
+\mathrm{FFN}(x) = \max(0, xW_1 + b_1)W_2 + b_2
+\end{equation}
+\begin{equation}
+\mathrm{LN}(x) = \gamma \odot \frac{x - \mu}{\sqrt{\sigma^2 + \epsilon}} + \beta
+\end{equation}
+
+\noindent\textbf{Training Objective, Noam Schedule, and Beam Search:} All weight matrices ($\mathrm{dim} > 1$) use Xavier uniform initialization. Training minimizes padding-ignored Cross-Entropy Loss with label smoothing ($\epsilon_{ls} = 0.1$)~\cite{szegedy2016}, Adam ($\beta_1 = 0.9, \beta_2 = 0.98, \epsilon = 10^{-9}$), gradient norm clipping at 1.0, and the Noam learning-rate schedule with warmup steps $T_{\text{w}} = 4000$:
+\begin{equation}
+\mathrm{lr}(t) = d_{\text{model}}^{-0.5} \cdot \min\!\left(t^{-0.5},\; t \cdot T_{\text{w}}^{-1.5}\right)
+\end{equation}
+Decoding (up to length 200) compares Greedy argmax against Beam Search ($B = 4$). Using a simplified power-law length normalization inspired by Wu et al.~\cite{wu2016} ($\alpha = 0.6$, dividing by $|y|^\alpha$ rather than $((5+|y|)/6)^\alpha$), candidates are scored by:
+\begin{equation}
+\mathrm{score}(y) = \frac{\sum_{t=1}^{|y|} \log P(y_t \mid y_{<t}, X)}{\max(|y|, 1)^\alpha}
+\end{equation}
+At each step, all $B \times B$ candidates are sorted globally; end-of-sequence completions are accepted only when ranked inside the top $B$ with sequence length exceeding 2 tokens, strictly maintaining $B$ active open beams until $B$ valid completions are collected.
+
+\subsubsection{Architectural Improvement: Modular Pre-LN Transformer}
+In Post-LN blocks (Fig.~\ref{fig:preln}(a)), $\mathrm{PostLN}(x) = \mathrm{LN}(x + \mathrm{Dropout}(\mathrm{Sublayer}(x)))$ applies normalization on the residual trunk, concentrating large initialization gradients ($O(d\sqrt{\ln d})$) near the top layer while attenuating signals toward earlier layers~\cite{xiong2020}. Using modular inheritance without modifying baseline components, we move normalization inside each residual branch (Fig.~\ref{fig:preln}(b)):
+\begin{equation}
+\mathrm{PreLN}(x) = x + \mathrm{Dropout}\!\left(\mathrm{Sublayer}(\mathrm{LN}(x))\right)
+\end{equation}
+Because unnormalized residual sums grow with depth, \textbf{two final LayerNorm layers} (one after the 6-layer encoder stack and one after the 6-layer decoder stack, each containing scale $\gamma$ and shift $\beta$) normalize representations prior to cross-attention and output projection. This adds $2 \times 2 \times 512 = 2,048$ parameters (51,825,544 total, +0.004\%) and bounds top-layer gradients by $O(d\sqrt{\ln d / L})$~\cite{xiong2020}.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.72\linewidth]{fig_postln_vs_preln.png}
+    \caption{Structural comparison between (a) Post-LN and (b) Pre-LN Transformer layers, reproduced from Xiong et al.~\cite{xiong2020}.}
+    \label{fig:preln}
+\end{figure}
+
+\subsection{Part 2: Pretrained LLM SFT ($< 3$B) and Post-Training Protocols}
+
+\subsubsection{Base Model Selection, Prompt Formatting, and Loss Masking}
+To address the closed-vocabulary and out-of-domain limits of scratch training while staying under 3B parameters, we select \textbf{Qwen/Qwen2.5-1.5B-Instruct} (1,543,714,304 total parameters, 28 layers, Grouped-Query Attention with 2 key-value heads)~\cite{qwen2024}. Its byte-level BPE tokenizer~\cite{radford2019} (151,936 vocabulary) encodes arbitrary UTF-8 characters losslessly. To evaluate zero-shot formatting without leaking WebNLG examples, we design an instruction system prompt specifying literal delimiter tags and \textbf{one synthetic non-WebNLG example}:
+\begin{quote}\footnotesize\ttfamily
+You are an information extraction assistant. Extract all DBpedia-style (subject, predicate, object) triples from the given English text. Output ONLY a single line using the literal tags <subject>, <predicate>, and <object> separated by spaces, with camelCase predicates, no explanations, no newlines, and no closing tags.\\
+Example:\\
+Text: Marie Curie was born in Warsaw and worked in Paris.\\
+Output: <subject> Marie Curie <predicate> birthPlace <object> Warsaw <subject> Marie Curie <predicate> workPlace <object> Paris
+\end{quote}
+Inputs are formatted with the model's standard chat template (maximum sequence length 384 tokens). During supervised fine-tuning, all system and user prompt tokens are masked with label $-100$ so cross-entropy loss is computed \textbf{exclusively on the target triple sequence and end-of-turn token}. At inference time, Qwen models are evaluated with deterministic Greedy decoding and deterministic Beam Search (4 beams, default library length penalty 1.0, maximum 200 new tokens).
+
+\subsubsection{Additional Pretrained Baselines (3-Shot kNN Retrieval and T5-base)}
+To avoid confounding schema learning with parameter adaptation when comparing zero-shot prompting against SFT, we include two pretrained baselines:
+\begin{itemize}
+    \item \emph{TF-IDF 3-Shot kNN Prompting:} Following retrieval-augmented in-context selection~\cite{liu2022}, a unigram--bigram TF-IDF vectorizer (capped at 50,000 features) retrieves the top-3 training texts most similar to each test sentence and prepends their linearized triples in \texttt{Text / Output} format (removing the fixed synthetic \emph{Marie Curie} example from the system prompt so the context stays strictly 3-shot), evaluated on Qwen2.5-1.5B-Instruct without gradient updates.
+    \item \emph{Full-Fine-Tuned T5-base (220M):} To benchmark a compact encoder--decoder baseline, we fine-tune T5-base~\cite{raffel2020} for 3 epochs ($\text{lr}=3\times 10^{-4}$, batch size 32, cosine warmup 5\%, FP32 master weights with bfloat16 autocast). Because T5's SentencePiece vocabulary maps \texttt{<} to \texttt{<unk>}, we register \texttt{<subject>}, \texttt{<predicate>}, and \texttt{<object>} as three regular added tokens with resized embeddings and re-insert single spaces around tags after decoding.
+\end{itemize}
+
+\subsubsection{Parameter-Efficient Supervised Fine-Tuning (LoRA SFT)}
+We attach \textbf{LoRA} adapters~\cite{hu2022} ($r = 16$, scaling $\alpha = 32$, dropout $0.05$) to all 7 linear projections per Transformer block (query, key, value, output, and the three gated MLP projections), yielding 18,464,768 trainable parameters (1.20\% of the model) in FP32 alongside frozen bfloat16 base weights. Optimization uses AdamW ($\text{lr} = 2\times 10^{-4}$, weight decay 0.01, effective batch size 32), a cosine schedule with 5\% linear warmup, and gradient clipping at 1.0. Before evaluation and ES optimization, LoRA weights are merged back into the base weights.
+
+\subsubsection{On-Policy DPO with NLL Anchor}
+After SFT, we run Greedy inference on 2,500 training samples (strictly excluding validation and test data) to mine on-policy preference pairs $(x, y_w, y_l)$, where $y_w$ is the gold linearized string and $y_l$ is any SFT prediction whose \textbf{order-invariant parsed triple set} $\hat{\mathcal{T}}$ differs from $\mathcal{T}^*$ or fails FSM parsing. Using set comparison ensures valid triple permutations are never mislabeled as negative pairs. Reference log-probabilities $\log \pi_{\text{ref}}$ are pre-cached from the frozen SFT checkpoint, and $\pi_\theta$ is fine-tuned for 2 epochs ($\text{lr} = 10^{-5}$, $\beta = 0.1$, effective batch size 16) with an NLL regularizer ($\lambda = 0.1$) on $y_w$~\cite{rafailov2023}. Defining log-ratio margin $\Delta_\theta$ (with Reward Margin reported in training logs as $\beta\,\Delta_\theta$):
+\begin{equation}
+\begin{aligned}
+\Delta_\theta &= \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)} \\
+\mathcal{L}_{\text{DPO}+\text{NLL}}(\theta) &= -\mathbb{E}\!\left[\log \sigma(\beta\,\Delta_\theta)\right] + 0.1\,\mathcal{L}_{\text{NLL}}(y_w \mid x)
+\end{aligned}
+\end{equation}
+
+\subsubsection{Full-Parameter Antithetic Evolution Strategies}
+To test gradient-free optimization against a non-differentiable set reward, we adapt full-parameter Antithetic Evolution Strategies (ES)~\cite{qiu2025}. For each greedy rollout $\hat{y}$, we compute a bounded verifiable reward:
+\begin{equation}
+\label{eq:es_reward}
+\begin{aligned}
+R(\hat{y}, \mathcal{T}^*) &= 0.7 \cdot F_1(\hat{\mathcal{T}}, \mathcal{T}^*) + 0.2 \cdot \mathbb{I}[\hat{\mathcal{T}} = \mathcal{T}^*] \\
+&\quad + 0.1 \cdot \mathbb{I}[\mathrm{Valid}(\hat{y})]
+\end{aligned}
+\end{equation}
+At iteration $t$, we sample a mini-batch of training prompts and $K = 10$ random noise seeds $s_1, \dots, s_K$ (20 antithetic candidates total) using \textbf{Common Random Numbers (CRN)} across all 20 candidates. Following Qiu et al.~\cite{qiu2025}, Gaussian noise $\epsilon(s_k) \sim \mathcal{N}(0, I)$ is regenerated deterministically layer-by-layer on the fly from integer seed $s_k$. Starting from a persistent FP32 master copy $\theta_{\text{FP32}}$ on GPU, each parameter tensor is perturbed in-place in bfloat16 by $\pm\sigma\epsilon(s_k)$ ($\sigma = 10^{-3}$) and restored to $\theta_{\text{FP32}}$. Rewards are standardized via population standard deviation $\sigma_{\text{pop}}$, and $\theta_{\text{FP32}}$ is updated via seed replay with step size $\alpha = 2\times 10^{-4}$:
+\begin{equation}
+\theta_{t+1} = \theta_t + \frac{\alpha}{K} \sum_{k=1}^{K} \frac{R_k^+ - R_k^-}{2\,\sigma_{\text{pop}}}\,\epsilon(s_k)
+\end{equation}
+Validation reward is checked every 5 iterations on 256 validation samples with patience of 3 evaluations. Algorithm~\ref{alg:es} summarizes this loop, where $\mathrm{Eval}(\theta, \mathcal{B})$ computes mean reward (Eq.~(\ref{eq:es_reward})) via greedy rollouts.
+
+\begin{algorithm}[H]
+\caption{Full-Parameter Antithetic Evolution Strategies with Seed Replay}
+\label{alg:es}
+\footnotesize
+\begin{algorithmic}[1]
+\Require Merged SFT weights $\theta_0$, train set $\mathcal{D}_{\text{tr}}$, dev set $\mathcal{D}_{\text{dev}}$, iterations $T$, pairs $K$, batch size $M$, noise scale $\sigma$, step size $\alpha$, eval interval $E$, patience $P$
+\Ensure Best validation checkpoint $\theta^*$
+\State Initialize FP32 master weights $\theta_{\text{FP32}} \leftarrow \mathrm{FP32}(\theta_0)$
+\State $R^* \leftarrow \mathrm{Eval}(\theta_0, \mathcal{D}_{\text{dev}})$, $\theta^* \leftarrow \theta_0$, $\text{stale} \leftarrow 0$
+\For{$t = 1$ to $T$}
+    \State Sample CRN mini-batch $\mathcal{B}_t \subset \mathcal{D}_{\text{tr}}$ of size $M$
+    \State Sample $K$ integer noise seeds $s_1, \dots, s_K$
+    \For{$k = 1$ to $K$}
+        \State $\theta \leftarrow \mathrm{BF16}(\theta_{\text{FP32}} + \sigma\,\epsilon(s_k))$
+        \State $R_k^+ \leftarrow \mathrm{Eval}(\theta, \mathcal{B}_t)$
+        \State $\theta \leftarrow \mathrm{BF16}(\theta_{\text{FP32}} - \sigma\,\epsilon(s_k))$
+        \State $R_k^- \leftarrow \mathrm{Eval}(\theta, \mathcal{B}_t)$
+    \EndFor
+    \State Compute population std $\sigma_{\text{pop}}$ of all $2K$ rewards $R_k^+, R_k^-$
+    \If{$\sigma_{\text{pop}} > 10^{-8}$}
+        \For{$k = 1$ to $K$}
+            \State $w_k \leftarrow (R_k^+ - R_k^-) / (2 K \sigma_{\text{pop}})$
+            \State $\theta_{\text{FP32}} \leftarrow \theta_{\text{FP32}} + \alpha\,w_k\,\epsilon(s_k)$
+        \EndFor
+    \EndIf
+    \State Restore $\theta \leftarrow \mathrm{BF16}(\theta_{\text{FP32}})$
+    \If{$t \bmod E = 0$ or $t = T$}
+        \State $R_{\text{dev}} \leftarrow \mathrm{Eval}(\theta, \mathcal{D}_{\text{dev}})$
+        \If{$R_{\text{dev}} > R^*$}
+            \State $R^* \leftarrow R_{\text{dev}}$, \;$\theta^* \leftarrow \theta$, \;$\text{stale} \leftarrow 0$
+        \Else
+            \State $\text{stale} \leftarrow \text{stale} + 1$
+        \EndIf
+        \If{$\text{stale} \ge P$}
+            \State \textbf{break}
+        \EndIf
+    \EndIf
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsubsection{Bundled Zero-Shot Improved ES Diagnostic}
+To probe why post-SFT ES stalled relative to Qiu et al.~\cite{qiu2025}, we design a bundled \textbf{Improved ES} diagnostic on a single L4 GPU ($T = 60$ iterations, $K = 6$ antithetic pairs, noise $\sigma = 10^{-3}$, step size $\alpha = 5 \times 10^{-4}$). Because seven protocol variables change simultaneously relative to post-SFT ES (zero-shot initialization, hierarchical reward, fixed 64-prompt pool, $K$, $\alpha$, $T$, and rounding), this run isolates whether ES can learn when un-saturated rather than isolating stochastic rounding alone:
+\begin{enumerate}
+    \item \emph{Non-Saturated Initialization \& Fixed Stratified Pool:} ES starts directly from zero-shot Qwen2.5-1.5B-Instruct rather than a saturated SFT checkpoint, optimizing a \textbf{fixed domain-stratified training pool} of 64 prompts (4 per training category) while monitoring generalization every 10 iterations on a disjoint 512-sample stratified validation pool.
+    \item \emph{Smooth Hierarchical Verifiable Reward:} To provide dense feedback when entities or relations are partially right before full triples match, we replace Eq.~(\ref{eq:es_reward}) with a four-term reward incorporating bag-of-elements F1 ($F_{1,\text{elem}}$ over role-tagged subjects, predicates, and objects):
+    \begin{equation}
+    \begin{aligned}
+    R_{\text{hier}}(\hat{y}, \mathcal{T}^*) &= 0.55\,F_1(\hat{\mathcal{T}}, \mathcal{T}^*) \\
+    &\quad + 0.20\,F_{1,\text{elem}}(\hat{\mathcal{T}}, \mathcal{T}^*) \\
+    &\quad + 0.15\,\mathbb{I}[\hat{\mathcal{T}} = \mathcal{T}^*] + 0.10\,\mathbb{I}[\mathrm{Valid}(\hat{y})].
+    \end{aligned}
+    \end{equation}
+    \item \emph{Unbiased IEEE-754 BF16 Stochastic Rounding:} Rather than nearest-even truncation (which stalls updates smaller than $\tfrac{1}{2}\mathrm{ULP}$), perturbed FP32 parameters are projected onto bfloat16 during rollouts via bit-level stochastic rounding~\cite{gupta2015}:
+    \begin{equation}
+    \begin{aligned}
+    \mathrm{SR}_{\text{BF16}}(x) &= \mathrm{trunc}_{16}\!\left(\mathrm{bits}_{32}(x) + u\right), \\
+    u &\sim \mathrm{Uniform}\{0, \dots, 2^{16}-1\},
+    \end{aligned}
+    \end{equation}
+    satisfying $\mathbb{E}[\mathrm{SR}_{\text{BF16}}(x)] = x$. Note that rollout noise $\sigma = 10^{-3}$ is already $\approx 8\times$ larger than $\mathrm{ULP}_{\text{bf16}}(0.03) \approx 1.2 \times 10^{-4}$ for typical attention/MLP weights (providing inherent dithering), so stochastic rounding primarily safeguards larger-magnitude weights (e.g., RMSNorm gains and QKV biases where ULP exceeds $\sigma$) and ensures unbiased deterministic master tracking before checkpoint selection.
+\end{enumerate}
+
+\subsubsection{2-Stage Held-out-Category Dev Set Protocol}
+Because WebNLG+ 2020's validation split shares all 16 training categories, standard validation loss does not track out-of-domain generalization. We test a two-stage protocol:
+\begin{enumerate}
+    \item \emph{Stage 1 (Epoch Selection):} Hold out 3 training categories (\emph{Airport}, \emph{Athlete}, \emph{Monument}) into an unseen proxy dev subset (1,000 samples removed from Stage~1 training), train on the remaining 13 categories (29,364 samples) for 3 epochs, and evaluate every 0.5 epoch on both a seen dev subset (1,000 samples drawn strictly from the official \textbf{validation split} excluding the 3 held-out categories) and the held-out unseen dev subset, selecting $E^* = \arg\max_E \tfrac{1}{2}(F_1^{\text{seen}} + F_1^{\text{unseen}})$.
+    \item \emph{Stage 2 (Retrain \& Post-Training):} Retrain Qwen2.5-1.5B-Instruct LoRA from scratch on 100\% of the training split (35,426 samples) with cosine decay calibrated to $E^*$ epochs, followed by On-Policy DPO and Full-Parameter ES.
+\end{enumerate}
+
+\section{Experiments and Results}
+
+\subsection{Dataset Distribution Shift and Schema Diagnostics}
+
+Table~\ref{tab:shift} quantifies the structural distribution shift in WebNLG+ 2020 across training (35,426 samples), validation (4,464 samples), and test (2,155 samples). Crucially, the 2,155 test texts are multiple verbalizations of only \textbf{745 unique RDF triple sets} (average 2.89 verbalizations per RDF set, meaning test instances are non-independent). Ground-truth XML analysis also exposes two sharp domain asymmetries:
+\begin{itemize}
+    \item \emph{Test Unseen Predicates vs.\ Unrecoverable Parentheticals:} On the three unseen test domains, seen predicate overlap is 86.4\% on \emph{Scientist} (with 0/918 = \textbf{0.0\%} parenthetical disambiguation suffixes absent from the input text), 48.2\% on \emph{Film} (260/1,008 = \textbf{25.8\%} unrecoverable parenthetical suffixes such as \emph{(1956 film)}), and 51.6\% on \emph{Musical\-Work} (585/1,018 = \textbf{57.5\%} unrecoverable parentheticals/units vs.\ 3.1\% parentheticals across all seen-domain triples).
+    \item \emph{Ground-Truth Cardinality $\times$ Domain Cross-Tabulation:} Across the 2,155 test instances, 1-triple inputs (405) consist of 135 Seen and 270 Unseen instances (\textbf{66.7\%} unseen, rising to 293/405 = \textbf{72.3\%} including 23 zero-subject-overlap \emph{City} texts across 104 \emph{City} texts / 35 RDF sets), whereas 2-triple inputs (445) are 272 Seen / 173 Unseen and $\ge 3$-triple inputs (1,305) are 758 Seen / 547 Unseen.
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Quantitative Train-to-Dev vs.\ Train-to-Test Distribution Shift on WebNLG+ 2020 (Test = 2,155 Texts Over 745 Unique RDF Sets)}
+\label{tab:shift}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.0cm}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{4.1cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Overlap Dimension vs.\ Training Split (16 categories)} & \textbf{Validation (4,464)} & \textbf{Test (2,155; 745 RDF sets)} & \textbf{Key Structural Implication} \\
+\midrule
+Seen DBpedia categories & 16 / 16 (100.0\%) & 16 / 19 (1,165 seen; 990 unseen = 45.9\%) & Unseen domains (\emph{Film}, \emph{Musical\-Work}, \emph{Scientist}) dominate test \\
+Distinct subject entity overlap & 97.0\% & 42.6\% (0\% on \emph{City} \& \emph{Celestial\-Body}) & Scratch-trained memorization collapses on unseen subjects \\
+Predicate occurrence overlap & 98.2\% & 80.1\% (40 unseen test predicates) & \emph{Film} (48.2\%) \& \emph{Musical\-Work} (51.6\%) suffer heavy schema shift \\
+Unrecoverable parentheticals absent from text & --- & Seen: 3.1\% total; Unseen: \emph{Film} 25.8\%, \emph{Musical\-Work} 57.5\%, \emph{Scientist} 0.0\% & Canonical Wikipedia tags impossible to extract from text alone \\
+Exact triple $(s, p, o)$ overlap & 89.7\% & 35.8\% & Validation split heavily rewards entity/triple memorization \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Experimental Setup, Hyperparameters, and Compute Cost}
+
+All experiments fix random seed 42. Hardware, parameter budgets, hyperparameters, and wall-clock runtimes are summarized in Table~\ref{tab:setup}. Held-out Stage~2, Held-out DPO, and Held-out ES all ran on an \textbf{A100-SXM4-80GB} GPU (BS $16\times 2 = 32$ for SFT; BS 128 for ES, identical to Standard ES), backed by committed Colab execution outputs; Stage~2 ran 3,322 micro-batches of size 16 with 2-step accumulation (\textbf{1,661 optimizer steps} over 1.5 epochs, 23.01~min). On-policy DPO mining across 2,500 training samples yielded 180 pairs from Standard SFT and 378 from Held-out SFT (0.81~min and 1.72~min cover policy optimization only). To obtain full per-sample JSONL archives and paired 745-RDF / 116-component bootstrap comparisons, we executed kNN-3 (4.60~min), T5-base (12.84~min), and a reproduced 3-epoch Qwen LoRA SFT run together on \textbf{A100-80GB}. Across two prior L4 runs and this A100 run (all at fixed seed 42), T5-base shows modest global F1 variance ($0.5075/0.5137 \rightarrow 0.5045/0.5160 \rightarrow 0.5014/0.5150$ Greedy/Beam), while reproduced A100 Qwen SFT reached identical Epoch-3 training loss (0.0086 vs.\ original 0.0086) yet scored 0.5040 vs.\ original 0.5277 Beam---driven cleanly by \emph{Artist} bimodal instability ($0.6796 \rightarrow 0.3202$). All paired CIs, Section~V taxonomy, counterfactual bounds, and KG consensus analyses evaluate these newly archived A100 JSONL predictions.
+
+\begin{table*}[t]
+\centering
+\caption{Experimental Configurations, Trainable Parameter Budgets, Compute Hardware, and Wall-Clock Costs (Single Run, Seed 42)}
+\label{tab:setup}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrlrl@{}}
+\toprule
+\textbf{Track / Model} & \textbf{Hardware} & \textbf{Trainable} & \textbf{Total Params} & \textbf{Batch \& Schedule / Key Hyperparameters} & \textbf{Time} & \textbf{Best Checkpoint / Log} \\
+\midrule
+Part 1: Transformer Post-LN & L4 (24 GB) & 51,823,496 & 51.82M & BS 32, 20 ep, Adam + Noam ($T_{\text{w}}=4000$), LS 0.1 & 49.64 min & Ep 19 (Val Loss 1.4200) \\
+Part 1: Transformer Pre-LN & L4 (24 GB) & 51,825,544 & 51.83M & Identical to Post-LN (+2 final LayerNorms = +2,048) & 50.16 min & Ep 19 (Val Loss 1.3316) \\
+\midrule
+Part 2: Qwen2.5-1.5B-Instruct (Zero-shot) & A100-80GB & 0 & 1,543,714,304 & Zero-shot, max len 384, Greedy (BS 128) & 2.06 min & Pretrained baseline \\
+Part 2: Standard SFT (3.0 ep) & A100-80GB & 18,464,768 (1.20\%) & 1.54B & LoRA $r=16, \alpha=32$, BS $16\times 2=32$, $\text{lr}=2\times 10^{-4}$, 3 ep & 47.75 min & Ep 3 (Val Loss 0.0255, 36.8 GB) \\
+Part 2: Standard SFT + DPO & A100-80GB & 18,464,768 LoRA & 1.54B & 180 pairs, BS $4\times 4=16$, $\text{lr}=10^{-5}$, $\beta=0.1$, NLL 0.1, 2 ep & 0.81 min* & Ep 2 (Margin 0.1506) \\
+Part 2: Standard SFT + ES & A100-80GB & 1.54B (FP32 master) & 1.54B & $K=10$ pairs (20 cands), BS 128, $\sigma=10^{-3}, \alpha=2\times 10^{-4}$ & 42.49 min & Iter 05 (Dev $R=0.9414$) \\
+\midrule
+Held-out Stage 1 (13 cats) & L4 (24 GB) & 18,464,768 LoRA & 1.54B & BS $8\times 4=32$ + grad ckpt, eval every 0.5 ep up to 3.0 ep & 243.11 min & $E^*=1.5$ (Bal 0.6745) \\
+Held-out Stage 2 (1.5 ep) & A100-80GB & 18,464,768 LoRA & 1.54B & 3,322 micro-batches (1,661 opt steps), BS $16\times 2=32$ & 23.01 min & 1.5 ep (Train Loss 0.0191) \\
+Held-out SFT + DPO & A100-80GB & 18,464,768 LoRA & 1.54B & 378 pairs, BS $4\times 4=16$, $\text{lr}=10^{-5}$, $\beta=0.1$, NLL 0.1, 2 ep & 1.72 min* & Ep 2 (Margin 0.2172) \\
+Held-out SFT + ES & A100-80GB & 1.54B (FP32 master) & 1.54B & $K=10$ pairs (20 cands), BS 128, early stop Iter 30 & 67.47 min & Iter 15 (Dev $R=0.8750$) \\
+\midrule
+Baseline: Qwen2.5-1.5B (3-shot kNN) & A100-80GB & 0 & 1.54B & TF-IDF top-3 exemplars, max src 768, Greedy (BS 128) & 4.60 min & Zero-train retrieval (L4 prior: 9.46 min) \\
+Baseline: T5-base (Seq2Seq) & A100-80GB & 220M & 220M & Full FT (FP32+BF16 AMP), BS $16\times 2=32$, $\text{lr}=3\times 10^{-4}$, 3 ep, +3 tags & 12.84 min & Ep 3 (Loss 0.0614; L4 prior: 28.87 min) \\
+Repro: Qwen SFT (3.0 ep, JSONL) & A100-80GB & 18,464,768 LoRA & 1.54B & LoRA $r=16, \alpha=32$, BS $16\times 2=32$, $\text{lr}=2\times 10^{-4}$, 3 ep & --- & Ep 3 (Loss 0.0086, 32 DPO pairs audited) \\
+Diagnostic: Zero-shot + Improved ES & L4 (24 GB) & 1.54B (FP32+SR) & 1.54B & $K=6$ pairs (12 cands), fixed 64 prompts, $\sigma=10^{-3}, \alpha=5\times 10^{-4}$, 60 iters & 89.67 min & Iter 60 (Dev F1 0.2053, 96.2\% chg) \\
+\bottomrule
+\end{tabular}%
+}
+\\[3pt]
+\raggedright\tiny *DPO times cover policy optimization only (excluding greedy mining and log-prob caching). Held-out Stage~2/DPO/ES rows reflect labels matching committed Colab logs; kNN-3, T5-base, and Repro Qwen SFT reflect archived A100 runs with full JSONL export.
+\end{table*}
+
+\subsection{Part 1: Initial Gradient Norms and Convergence Dynamics}
+
+To test Xiong et al.~\cite{xiong2020} directly on our actual PyTorch modules, we measured the Frobenius norm of FFN second-layer ($W_2$) gradients across layers L1--L6 over 10 real WebNLG+ 2020 training mini-batches (batch size 32) at Xavier initialization with dropout disabled (evaluation mode; Table~\ref{tab:grad_norms}). Two empirical facts emerge that refine simplified theoretical claims:
+\begin{enumerate}
+    \item \emph{Decoder vs.\ Encoder Asymmetry in Post-LN:} In the Post-LN decoder, top-layer L6 gradients are \textbf{$5.73\times$} larger than bottom-layer L1 gradients (1.4826 vs.\ 0.2590), consistent with severe bottom-layer attenuation. However, in the Post-LN encoder, $L6/L1 = 1.29$ (1.4105 vs.\ 1.0895), noticeably milder than naive scaling estimates.
+    \item \emph{Pre-LN Reduces Top-Layer Scale and Inverts Both Stacks:} Pre-LN lowers top-layer L6 gradient magnitude by $2.53\times$ in the encoder (1.4105 $\rightarrow$ 0.5568, matching $\sqrt{6} \approx 2.45$ in~\cite{xiong2020}) and $3.20\times$ in the decoder (1.4826 $\rightarrow$ 0.4630, exceeding $\sqrt{6}$), while inverting the profile so L1 exceeds L6 by $2.58\times$ in the encoder and $1.70\times$ in the decoder (single-seed/10-batch estimate). Because Adam is coordinate-wise scale-invariant, these initialization norm imbalances alone do not prove slower convergence without a warmup-free ablation and peak-LR sweep.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{Measured Initialization FFN $W_2$ Gradient Norms Across L1--L6 (10 Real WebNLG Batches, BS=32, Dropout OFF)}
+\label{tab:grad_norms}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\textbf{Stack / Norm} & \textbf{L1} & \textbf{L2} & \textbf{L3} & \textbf{L4} & \textbf{L5} & \textbf{L6} & \textbf{Ratio L6/L1} \\
+\midrule
+Post-LN Encoder & 1.0895 & 1.2032 & 1.2784 & 1.2608 & 1.3323 & 1.4105 & 1.29 \\
+Pre-LN Encoder & 1.4362 & 1.0263 & 0.8182 & 0.7302 & 0.6448 & 0.5568 & 0.39 \\
+\midrule
+Post-LN Decoder & 0.2590 & 0.3833 & 0.5463 & 0.7204 & 1.0019 & 1.4826 & \textbf{5.73} \\
+Pre-LN Decoder & 0.7857 & 0.6189 & 0.6016 & 0.5386 & 0.4799 & 0.4630 & \textbf{0.59} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Fig.~\ref{fig:loss_part1} plots the 20-epoch training and validation curves. Pre-LN reaches 1.4186 validation loss by Epoch~5, already outperforming Post-LN's Epoch-19 best checkpoint (1.4200), and reaches 1.3316 at Epoch~19. Because both runs use the exact same Noam schedule ($T_{\text{w}} = 4000$, peaking at $\mathrm{lr} \approx 7.0\times 10^{-4}$ around Epoch~3.6 at BS~32, versus $\sim$25k tokens/batch in~\cite{vaswani2017}) without a peak-LR sweep or no-warmup ablation~\cite{xiong2020}, and because both reach best validation loss at Epoch~19 prior to full plateau, the observed +0.0600-point test gain reflects \textbf{faster optimization under a fixed budget and schedule} rather than proven warmup-free invariance or asymptotic convergence superiority. Furthermore, scratch Pre-LN (0.2676 Beam) trails pretrained T5-base (0.5150 Beam) by $-0.2474$ points because T5-base combines large-scale self-supervised pretraining, $4.2\times$ more capacity (220M vs.\ 51.83M), and a 32k pretrained SentencePiece vocabulary over open-domain entities versus our 5k train-only BPE (leaving 0\% subject overlap on \emph{City} and \emph{Celestial\-Body} unrecoverable from scratch).
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{loss_curve.png}
+    \caption{Part~1 training and validation cross-entropy loss over 20 epochs: Post-LN baseline vs.\ Pre-LN.}
+    \label{fig:loss_part1}
+\end{figure}
+
+\subsection{Part 2: SFT, ES, and Held-out Training Trajectories}
+
+Standard LoRA SFT (Fig.~\ref{fig:llm_sft}) lowers training loss from 0.0705 (Epoch~1) to 0.0215 (Epoch~2) and 0.0086 (Epoch~3), with validation loss improving monotonically (0.0359 $\rightarrow$ 0.0258 $\rightarrow$ 0.0255).
+
+In contrast, post-SFT Full-Parameter ES exhibits no clear learning trajectory: because each iteration samples a new mini-batch of 128 training prompts whose memorized SFT rewards already saturate around 0.94--0.98, fluctuations in the population mean (0.9575 at Iter~05 to 0.9821 at Iter~10) reflect per-batch difficulty variance rather than training progress. Validation reward on 256 dev samples stays nearly flat: 0.9370 (Iter~00) $\rightarrow$ 0.9414 (Iter~05, +0.0044 points) $\rightarrow$ 0.9382 (Iter~10) $\rightarrow$ 0.9369 (Iter~20), characteristic of checkpoint-selection variance (winner's curse).
+
+In Stage~1 of the Held-out Dev study (Fig.~\ref{fig:heldout_s1}), Seen Dev F1 rises overall across 0.5-epoch checkpoints (0.8309, 0.8844, 0.9036, 0.9295, 0.9281, 0.9304, with a minor dip at Epoch~2.5), while Held-out Unseen F1 fluctuates within a narrow band (0.4210, 0.4157, \textbf{0.4455}, 0.3921, 0.3958, 0.3985). Balanced score peaks nominally at $E^* = 1.5$ (0.6745 vs.\ 0.6608 at Epoch~2.0, with unseen F1 shifting by $-0.0534$ points or $-12.0\%$ relative) on a single 1,000-sample run evaluated along a 3-epoch cosine schedule whose LR had not yet decayed to zero.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{llm_sft_loss_curve.png}
+    \caption{Qwen2.5-1.5B-Instruct LoRA SFT training and validation loss over 3 epochs (best validation loss 0.0255).}
+    \label{fig:llm_sft}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{heldout_stage1_curve.png}
+    \caption{Stage~1 curve on proxy unseen categories (\emph{Airport}, \emph{Athlete}, \emph{Monument}) showing nominal peak $E^* = 1.5$ (unseen F1 0.4455, balanced 0.6745).}
+    \label{fig:heldout_s1}
+\end{figure}
+
+\subsection{Overall Quantitative Comparison and External Reference Context}
+
+Table~\ref{tab:overall} reports overall test results ($n = 2,155$; gold = 6,945 triples = 3.22 triples/text) alongside average predicted triples per text. Table~\ref{tab:seen_unseen} cleanly separates Part~1 (sample-weighted Macro-F1 across domains) and Part~2 (subset Micro-F1) across Seen (1,165) vs.\ Unseen (990) domains so Macro and Micro metrics are never mixed in a single sub-block.
+
+\begin{table*}[t]
+\centering
+\caption{Overall Full-Triple Test Comparison ($n = 2,155$; Gold Avg = 3.22 Triples/Text) Across All Models (Single Run, Seed 42)}
+\label{tab:overall}
+\footnotesize
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\textbf{Track \& Model (Decoding)} & \textbf{Pred/Text} & \textbf{Micro-P} & \textbf{Micro-R} & \textbf{Micro-F1} & \textbf{Macro-F1} & \textbf{Exact-Set} & \textbf{Unparse} \\
+\midrule
+Part 1: Post-LN Scratch (Greedy) & 3.42 & 0.1989 & 0.2108 & 0.2047 & 0.1780 & 0.0176 & 0.0125 \\
+Part 1: Post-LN Scratch (Beam $B=4$) & 3.10 & 0.2117 & 0.2036 & 0.2076 & 0.1791 & 0.0172 & \textbf{0.0032} \\
+Part 1: Pre-LN Scratch (Greedy) & 3.32 & 0.2595 & 0.2677 & 0.2635 & 0.2267 & 0.0613 & 0.0274 \\
+Part 1: Pre-LN Scratch (Beam $B=4$) & 3.11 & 0.2726 & 0.2628 & \textbf{0.2676} & 0.2254 & \textbf{0.0617} & 0.0074 \\
+\midrule
+Part 2: Qwen2.5-1.5B-Instruct (Zero-shot, Greedy) & 2.56 & 0.2006 & 0.1591 & 0.1775 & 0.1724 & 0.0487 & 0.1090 \\
+Diagnostic: Zero-shot + Improved ES (Greedy) & --- & 0.2394 & 0.2157 & 0.2269 & 0.2329 & 0.0650 & 0.0084 \\
+Diagnostic: Zero-shot + Improved ES (Beam $B=4$) & --- & 0.2611 & 0.2367 & 0.2483 & 0.2540 & 0.0766 & 0.0042 \\
+Baseline: Qwen2.5-1.5B (3-shot kNN, Greedy, A100) & --- & 0.4224 & 0.3646 & 0.3914 & 0.3882 & 0.1633 & 0.0613 \\
+Baseline: T5-base 220M (Greedy, A100) & --- & 0.5095 & 0.4936 & 0.5014 & 0.4964 & 0.2515 & 0.0329 \\
+Baseline: T5-base 220M (Beam $B=4$, A100) & --- & 0.5224 & 0.5078 & 0.5150 & 0.5077 & 0.2687 & 0.0176 \\
+Repro: Standard SFT 3.0 ep (Beam, A100) & --- & --- & --- & 0.5040 & --- & 0.2891 & 0.0037 \\
+Part 2: Standard SFT 3.0 ep (Greedy) & 3.46 & 0.4456 & 0.4780 & 0.4612 & 0.4616 & 0.2659 & 0.0130 \\
+Part 2: Standard SFT 3.0 ep (Beam) & 3.35 & 0.5175 & 0.5384 & 0.5277 & 0.5246 & 0.3067 & 0.0088 \\
+Part 2: Standard SFT+DPO (Greedy) & 3.46 & 0.4497 & 0.4822 & 0.4654 & 0.4668 & 0.2710 & 0.0148 \\
+Part 2: Standard SFT+DPO (Beam) & 3.35 & \textbf{0.5205} & 0.5414 & 0.5307 & \textbf{0.5295} & 0.3067 & 0.0102 \\
+Part 2: Standard SFT+ES (Greedy) & 3.47 & 0.4428 & 0.4772 & 0.4593 & 0.4607 & 0.2659 & 0.0162 \\
+Part 2: Standard SFT+ES (Beam) & 3.36 & 0.5202 & \textbf{0.5425} & \textbf{0.5312} & 0.5287 & \textbf{0.3077} & 0.0088 \\
+\midrule
+Ablation: Held-out SFT 1.5 ep (Greedy) & 3.53 & 0.4161 & 0.4562 & 0.4352 & 0.4423 & 0.2478 & 0.0223 \\
+Ablation: Held-out SFT 1.5 ep (Beam) & 3.39 & 0.4889 & 0.5150 & 0.5016 & 0.5028 & 0.2896 & 0.0074 \\
+Ablation: Held-out SFT+DPO (Greedy) & \textbf{3.89} & 0.3824 & 0.4613 & 0.4182 & 0.4366 & 0.2278 & 0.0306 \\
+Ablation: Held-out SFT+DPO (Beam) & 3.68 & 0.4548 & 0.5188 & 0.4847 & 0.4945 & 0.2585 & 0.0121 \\
+Ablation: Held-out SFT+ES (Greedy) & 3.53 & 0.4169 & 0.4566 & 0.4358 & 0.4431 & 0.2506 & 0.0227 \\
+Ablation: Held-out SFT+ES (Beam) & 3.40 & 0.4905 & 0.5169 & 0.5034 & 0.5051 & 0.2886 & 0.0074 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table}[t]
+\centering
+\caption{Seen (16 Categories, $n=1,165$) vs.\ Unseen (3 Categories, $n=990$) Test Breakdown (Beam Except Zero-Shot)}
+\label{tab:seen_unseen}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\multicolumn{5}{l}{\textbf{Part 1: Sample-Weighted Per-Domain Macro-F1 \& Exact-Set}} \\
+\textbf{Model} & \textbf{Seen Macro-F1} & \textbf{Seen Exact} & \textbf{Unseen Macro-F1} & \textbf{Unseen Exact} \\
+\midrule
+Post-LN Scratch (Beam) & 0.3258 & 0.0309 & 0.0065 & 0.0010 \\
+Pre-LN Scratch (Beam) & 0.4100 & 0.1133 & 0.0082 & 0.0010 \\
+\midrule
+\multicolumn{5}{l}{\textbf{Part 2: Exact Subset Micro-F1 \& Exact-Set}} \\
+\textbf{Model} & \textbf{Seen Micro-F1} & \textbf{Seen Exact} & \textbf{Unseen Micro-F1} & \textbf{Unseen Exact} \\
+\midrule
+Qwen2.5-1.5B-Instruct (Zero-shot, Greedy) & 0.1862 & 0.0361 & 0.1656 & 0.0636 \\
+Baseline: Qwen 3-shot kNN (Greedy, A100) & 0.5230 & --- & 0.2084 & --- \\
+Repro: Standard SFT (3.0 ep, Beam, A100) & 0.6966 & --- & 0.2509 & --- \\
+Standard SFT (3.0 ep) & 0.7375 & 0.4575 & 0.2521 & 0.1293 \\
+Standard SFT (3.0 ep) + DPO & 0.7370 & 0.4549 & \textbf{0.2590} & \textbf{0.1323} \\
+Standard SFT (3.0 ep) + ES & \textbf{0.7403} & \textbf{0.4584} & 0.2566 & 0.1303 \\
+\midrule
+Held-out SFT (1.5 ep) & 0.6995 & 0.4249 & 0.2438 & 0.1303 \\
+Held-out SFT (1.5 ep) + DPO & 0.6784 & 0.3700 & 0.2385 & 0.1273 \\
+Held-out SFT (1.5 ep) + ES & 0.7008 & 0.4232 & 0.2471 & 0.1303 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Published WebNLG+ 2020 English Text-to-RDF Reference Systems~\cite{ferreira2020} (Official WebNLG Script: Element-Level Matching)}
+\label{tab:webnlg_ref}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Published System} & \textbf{Strict F1} & \textbf{Exact F1} & \textbf{Partial F1} & \textbf{Ent Type F1} \\
+\midrule
+Shared-Task Baseline & 0.127 & 0.158 & 0.200 & 0.193 \\
+CycleGT & 0.309 & 0.342 & 0.360 & 0.343 \\
+bt5 (T5-based)~\cite{agarwal2020} & 0.675 & 0.682 & \textbf{0.713} & \textbf{0.737} \\
+Amazon AI (Shanghai)~\cite{ferreira2020} & \textbf{0.686} & \textbf{0.689} & 0.696 & 0.700 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Strictly matching decoding modes and separating absolute point differences from relative percentages yields five grounded conclusions:
+\begin{enumerate}
+    \item \emph{Pretraining \& Retrieval Drive Accuracy; Paired Bootstrap Resolves T5-Base vs.\ Qwen SFT:} Zero-shot Qwen2.5-1.5B-Instruct Greedy scores 0.1775 (A100-80GB, BS 128) and 0.1754 (L4, BS 64), while same-seed T5-base re-runs vary by 0.0023--0.0030 globally; Improved ES (0.2269) is compared strictly against its matched L4 baseline (0.1754). Adding TF-IDF 3-shot exemplars lifts Greedy Micro-F1 from 0.1775 to 0.3914 (+0.2139 points; kNN-3 745-RDF CI [0.3693, 0.4145], 116-Component CI [0.3243, 0.4643]), combining format prompting with \textbf{exact-triple copying} (Seen-Trip 0.7124 vs.\ Nov-Trip 0.2692 over 35.8\% seen test triples). On A100-80GB with full paired JSONLs, T5-base Beam (0.5150) and reproduced Qwen SFT Beam (0.5040) are \textbf{statistically indistinguishable}: paired delta $= +0.0111$ (745-RDF CI [$-0.0085, +0.0314$]; 116-Component CI [$-0.0568, +0.0808$]). Under matched Greedy decoding, T5-base (0.5014) beats Qwen SFT by $+0.0485$ under 745-RDF CI [$+0.0268, +0.0698$], yet crosses zero under 116-Component clustering ($+0.0480$, CI [$-0.0274, +0.1211$]), proving how strongly shared-triple component clustering widens statistical uncertainty ($\sim$2.5--3$\times$).
+    \item \emph{Beam Search Sensitivity Contrast:} On reproduced Qwen SFT, deterministic 4-beam search adds $+0.0511$ points (745-RDF CI [$+0.0430, +0.0598$]; 116-Component CI [$+0.0341, +0.0699$]; original SFT gained $+0.0665$ by cutting $-645$ FPs and adding $+419$ TPs). Full-fine-tuned T5-base gains only $+0.0136$ points (745-RDF CI [$+0.0091, +0.0184$]; 116-Component [$+0.0077, +0.0195$]). Because architecture, scale, tuning method (rank-16 LoRA vs.\ full FT), and hyperparameter tuning co-vary, the mechanism remains an open hypothesis.
+    \item \emph{DPO and Post-SFT ES Remain Statistically Unresolved Without Paired CIs:} Under Beam Search, original SFT+DPO (+0.0030 points, Exact-Set unchanged at 0.3067) and SFT+ES (+0.0035 points) lacked archived checkpoint JSONLs for paired CIs---remaining statistically unresolved and comparable in magnitude to same-seed L4/A100 run-to-run variance. Under Greedy decoding, SFT+ES dropped below SFT ($0.4612 \rightarrow 0.4593$, unparseable $1.30\% \rightarrow 1.62\%$).
+    \item \emph{Held-out Early Stopping Is Negative Under This Protocol:} Truncating training to 1.5 epochs lowers SFT Beam Micro-F1 by $-0.0261$ points vs.\ original 3.0-epoch SFT ($0.5277 \rightarrow 0.5016$), lowers Seen ($0.7375 \rightarrow 0.6995$) and Unseen ($0.2521 \rightarrow 0.2438$) Micro-F1, and raises Greedy unparseability ($1.30\% \rightarrow 2.23\%$, $1.7\times$).
+    \item \emph{Zero-Shot Improved ES Moves Above Zero-Shot While Lagging kNN-3:} Improved ES lifts Greedy Micro-F1 from 0.1754 to 0.2269 (+0.0515 points, 0.2483 Beam) and cuts unparseability 13.5$\times$ ($11.37\% \rightarrow 0.84\%$), yet still trails kNN-3 (0.3914) while taking 89.67~min on L4 vs.\ 9.46~min (L4) / 4.60~min (A100) for kNN-3.
+\end{enumerate}
+
+For external context, Table~\ref{tab:webnlg_ref} summarizes published WebNLG+ 2020 English Text-to-RDF results~\cite{ferreira2020}. The official script computes \textbf{element-level} F1 via SemEval-2013 alignment (\texttt{nervaluate}), whereas our primary metric enforces \textbf{full-triple exact match} on minimally cleaned gold strings (rather than raw XML strings). Even after installing \texttt{nervaluate} in Colab, the official WebNLG+ evaluation script still exited with code 1 following BeautifulSoup HTML-parser warnings on the generated XML files. A pure-Python greedy element-level heuristic yields 0.7149 \emph{ElemExact} on reproduced Qwen SFT Beam (and 0.6155 on kNN-3)---noticeably looser than \texttt{nervaluate} and non-comparable to Table~\ref{tab:webnlg_ref}. Table~\ref{tab:diagnostics} compiles the archived L4/A100 diagnostic breakdowns and paired A100 bootstrap CIs.
+
+\begin{table*}[t]
+\centering
+\caption{Clustered 95\% Bootstrap CIs (745-RDF vs.\ 116-Component), Matching Ablations, Seen/Novel Splits, and Domain $\times$ Cardinality}
+\label{tab:diagnostics}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccccc@{}}
+\toprule
+\textbf{Archived Baseline Model} & \textbf{Strict (745-RDF CI / 116-Comp CI)} & \textbf{Norm} & \textbf{Strip-Par} & \textbf{No-Pred} & \textbf{Seen-Trip} & \textbf{Nov-Trip} & \textbf{Seen 1/2/$\ge$3} & \textbf{Unseen 1/2/$\ge$3} \\
+\midrule
+Qwen kNN-3 (Greedy, A100) & 0.3914 [0.3693, 0.4145] / [0.3243, 0.4643] & 0.4065 & 0.4540 & 0.5398 & 0.7124 & 0.2692 & 0.610 / 0.539 / 0.516 & 0.338 / 0.222 / 0.189 \\
+Qwen SFT Repro (Beam, A100) & 0.5040 [0.4739, 0.5350] / [0.3985, 0.6169] & 0.5092 & 0.5577 & 0.5982 & \textbf{0.9233} & 0.2906 & \textbf{0.626} / 0.639 / 0.709 & 0.317 / 0.303 / \textbf{0.235} \\
+T5-base 220M (Greedy, L4*) & 0.5045 [0.4768, 0.5311] / --- & 0.5089 & 0.5594 & 0.6011 & 0.8642 & 0.3394 & 0.488 / 0.681 / 0.703 & \textbf{0.378} / 0.336 / 0.223 \\
+T5-base 220M (Beam, L4*) & \textbf{0.5160} [0.4879, 0.5432] / --- & \textbf{0.5206} & \textbf{0.5730} & \textbf{0.6137} & 0.8766 & \textbf{0.3479} & 0.488 / \textbf{0.686} / \textbf{0.718} & 0.374 / \textbf{0.342} / 0.234 \\
+\bottomrule
+\end{tabular}%
+}
+\\[3pt]
+\raggedright\tiny *A100 paired bootstrap deltas (2,000 resamples; T5 Beam 0.5150, T5 Greedy 0.5014, SFT Beam 0.5040, kNN-3 0.3914; reported as 745-RDF CI | 116-Comp CI): T5 Beam $-$ SFT Beam $= +0.0111$ [$-0.0085, +0.0314$] | [$+0.0109$, $-0.0568, +0.0808$]; T5 Greedy $-$ SFT Greedy $= +0.0485$ [$+0.0268, +0.0698$] | [$+0.0480$, $-0.0274, +0.1211$]; SFT Beam $-$ SFT Greedy $= +0.0511$ [$+0.0430, +0.0598$] | [$+0.0506$, $+0.0341, +0.0699$]; T5 Beam $-$ T5 Greedy $= +0.0136$ [$+0.0091, +0.0184$] | [$+0.0136$, $+0.0077, +0.0195$]; SFT Beam $-$ kNN-3 $= +0.1123$ [$+0.0893, +0.1361$] | [$+0.1127$, $+0.0377, +0.1778$]. Parseable-Only Strict F1: A100 kNN-3 0.4034 (2,023/2,155), A100 SFT Beam 0.5049 (2,147/2,155), L4 T5 Beam 0.5244 (2,108/2,155). Seen-Trip vs.\ Nov-Trip mixes memorization with domain shift.
+\end{table*}
+
+\subsection{Breakdown by Triple Count per Sentence ($1$, $2$, $\ge 3$)}
+
+Table~\ref{tab:cardinality} (Appendix~A) stratifies Beam Search metrics across triple-count buckets alongside the ground-truth Seen/Unseen composition inside each bucket. Weighting Qwen SFT's Seen (0.7375) and Unseen (0.2521) scores by bucket composition predicts 0.41 / 0.55 / 0.53 across 1 / 2 / $\ge 3$ triples, tracking actual Qwen SFT scores (0.44 / 0.54 / 0.53) as indirect distributional evidence. However, Table~\ref{tab:diagnostics} shows that compositional mix is only part of the story: on seen buckets, kNN-3 decreases monotonically with cardinality (0.610 / 0.539 / 0.516), whereas both fine-tuned Qwen SFT Repro (0.626 / 0.639 / 0.709, with 1.08 / 2.07 / 4.42 predicted triples/text) and T5-base Beam (0.488 / 0.686 / 0.718, with 1.07 predicted triples/text on 1-triple) increase on multi-triple seen instances (and T5-base drops sharpest on seen 1-triple); within unseen categories all three drop (kNN-3 0.338 / 0.222 / 0.189; Qwen SFT Repro 0.317 / 0.303 / 0.235; T5-base 0.374 / 0.342 / 0.234). For scratch Pre-LN, weighting Table~\ref{tab:seen_unseen}'s domain-weighted Seen (0.41) and Unseen (0.008) Macro-F1 scores predicts $\approx 0.14$ on 1-triple and $\approx 0.24$ on $\ge 3$-triple Micro-F1, whereas observed Pre-LN Micro-F1 is 0.0371 vs.\ 0.2955. Alongside Macro-vs.-Micro metric non-equivalence, we hypothesize a length-prior effect where predicting 3.11 triples/text regardless of gold length caps precision on 1-triple inputs (unconfirmed without per-bucket predicted counts).
+
+\subsection{Per-Domain Evaluation across All 19 Categories}
+
+Table~\ref{tab:domains} (Appendix~A) lists per-domain Micro-F1 across all 19 test categories. Notice that several per-domain swings must be interpreted cautiously due to small unique-RDF-set counts: crucially, our reproduced 3-epoch Qwen SFT run on A100-80GB (identical Epoch-3 loss 0.0086) also dropped sharply on \emph{Artist} ($n = 129$, 46 RDF sets: \textbf{0.3202} vs.\ original 3-epoch 0.6796 and Held-out 1.5-epoch 0.2957), whereas almost all other seen categories remained near original 3-epoch performance. This directly resolves the \emph{Artist} anomaly as a \textbf{bimodal LoRA run-to-run instability} rather than Held-out underfitting. Conversely, \emph{Celestial\-Body} ($n = 63$, 22 RDF sets) sits at 0.2729--0.2768 across both 3-epoch runs vs.\ 0.4740--0.5147 (Held-out) and 0.4337--0.4402 (zero-shot / kNN-3). On unseen categories, Held-out 1.5 epochs noticeably degrades \emph{Film} ($n=333$, 115 RDF sets: $0.3063 \rightarrow 0.2449$ for SFT; $0.3119 \rightarrow 0.2523$ for ES, $-0.0596$ points), outweighing minor shifts on \emph{Scientist} and \emph{Musical\-Work}.
+
+\subsection{Corpus-Level Knowledge Graph Aggregation}
+
+Table~\ref{tab:kg} reports exact-string graph statistics after deduplicating all 2,155 test predictions against the 604 unique edges of the test split. Note two crucial methodological factors explaining why sentence-level precision (0.5202 for Standard SFT+ES Beam) drops sharply to 0.2244 at the corpus level (over 77\% false positives):
+\begin{enumerate}
+    \item \emph{Mechanical Deduplication Asymmetry:} Because the test set averages 2.89 verbalizations per RDF set, consistent true-positive triples collapse across paraphrases into single shared edges, whereas diverse per-utterance hallucinations fail to overlap and accumulate separately---mechanically deflating corpus precision relative to sentence-level Micro-P.
+    \item \emph{Absence of Canonicalization \& Literal-as-Node Inflation:} Minor surface variants spawn distinct edges and nodes, and literal values (e.g., ``324720797'' or ``9833520000000.0'' in Fig.~\ref{fig:kg}) are currently counted alongside entities inside node totals (1,030 vs.\ 578). Furthermore, because the gold KG is derived from the test split itself, corpus recall (0.7169) is evaluated on closed-corpus deduplicated sets and is not comparable to sentence-level Micro-R (0.5425). Fig.~\ref{fig:kg} visualizes the 2-hop raw string-matched neighborhood around \emph{United States} for Standard SFT+ES (Beam).
+\end{enumerate}
+
+To evaluate entity/literal node separation and \textbf{consensus filtering} under both utterance-level support ($k \ge 1..4$) and distinct RDF-set support ($k_{\text{set}} \ge 1..4$), we run both diagnostics on archived \textbf{T5-base (Beam, A100)} predictions. Gold test KG nodes split into \textbf{450 entities and 128 literals} (578 total), vs.\ 731 entities and 255 literals (986 total) for T5-base Beam. Separating literals clarifies node semantics without altering the edge set, so Precision--Recall changes stem \textbf{solely} from consensus filtering. Inspecting the test Precision--Recall curve retrospectively (Fig.~\ref{fig:kg_consensus}), utterance consensus $k \ge 3$ trims candidate edges from 1,826 to 583, lifting precision from 0.2212 to 0.5420 while reducing recall from 0.6689 to 0.5232 (404 down to 316 TP edges; F1 $0.3325 \rightarrow 0.5324$). Crucially, requiring support across \textbf{distinct RDF sets} ($k_{\text{set}} \ge 3$) drops recall much more sharply to 0.2980 (180 TP edges; precision 0.4945, F1 0.3719) because only cross-set shared edges qualify---proving that utterance consensus relies heavily on both WebNLG+ 2020's 2.89 verbalizations/set and its 3.93-set edge overlap. Meanwhile, repeated errors on hub \emph{Super Capers} (Fig.~\ref{fig:kg_consensus}, right) such as \texttt{length: 98 (minutes)} ($k=22$) and \texttt{director: Ray Griggs} ($k=30$) survive even strict consensus thresholds.
+
+\begin{table}[t]
+\centering
+\caption{Corpus-Level KG Aggregation (Part A: $k \ge 1$) and Utterance vs.\ RDF-Set Consensus Filtering (Part B: Archived A100 T5-base Beam)}
+\label{tab:kg}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\multicolumn{7}{l}{\textbf{Part A: Raw Exact-String KG Deduplication ($k \ge 1$, Literals Counted as Nodes)}} \\
+\textbf{KG Source / Threshold} & \textbf{Nodes (Ent+Lit)} & \textbf{Raw} & \textbf{Unique Edges} & \textbf{Edge P} & \textbf{Edge R} & \textbf{Edge F1} \\
+\midrule
+Gold Test Split KG & 578 (450+128) & 6,945 & 604 & --- & --- & --- \\
+Qwen Standard SFT+ES (Beam) & 1,030 & 7,243 & 1,930 & \textbf{0.2244} & \textbf{0.7169} & \textbf{0.3418} \\
+Qwen Held-out SFT+ES (Beam) & 1,038 & 7,319 & 2,017 & 0.2072 & 0.6921 & 0.3190 \\
+T5-base Beam (A100, $k \ge 1$) & 986 (731+255) & --- & 1,826 & 0.2212 & 0.6689 & 0.3325 \\
+\midrule
+\multicolumn{7}{l}{\textbf{Part B: Utterance ($k$) vs.\ Distinct RDF-Set ($k_{\text{set}}$) Consensus on A100 T5-base Beam (vs.\ 604 Gold)}} \\
+\textbf{Support Threshold} & \textbf{TP Edges} & \textbf{---} & \textbf{Edges} & \textbf{Edge P} & \textbf{Edge R} & \textbf{Edge F1} \\
+\midrule
+Utterance ($k \ge 2$) & 365 & --- & 845 & 0.4320 & 0.6043 & 0.5038 \\
+Utterance ($k \ge 3$) & 316 & --- & 583 & 0.5420 & 0.5232 & \textbf{0.5324} \\
+Utterance ($k \ge 4$) & 231 & --- & 401 & \textbf{0.5761} & 0.3825 & 0.4597 \\
+\midrule
+RDF-Set ($k_{\text{set}} \ge 2$) & 243 & --- & 615 & 0.3951 & 0.4023 & 0.3987 \\
+RDF-Set ($k_{\text{set}} \ge 3$) & 180 & --- & 364 & 0.4945 & 0.2980 & 0.3719 \\
+RDF-Set ($k_{\text{set}} \ge 4$) & 145 & --- & 253 & 0.5731 & 0.2401 & 0.3384 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.82\textwidth]{kg_sample.png}
+    \caption{2-hop raw exact-string neighborhood around hub \emph{United States} for Standard SFT+ES (Beam; corpus edge precision 0.2244). Nodes include literal strings (e.g., populations/areas) and edges reflect exact string co-occurrence without entity linking or TP/FP color coding.}
+    \label{fig:kg}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.96\textwidth]{kg_consensus_pr.png}
+    \caption{Corpus-level KG diagnostics on archived A100 T5-base (Beam) predictions. Left: Utterance consensus filtering P--R trade-off ($k \ge 1..4$), where $k \ge 3$ lifts precision from 0.2212 to 0.5420 at recall 0.5232 (vs.\ $k_{\text{set}} \ge 3$: 0.4945 P, 0.2980 R). Right: Top-16 predicted edges incident to \emph{Film} hub \emph{Super Capers} (green = True Positive, red = False Positive, squares = literal nodes), illustrating repeated unit variants (\texttt{98 (minutes)}, $k=22$) and unseen-predicate errors (\texttt{director}, $k=30$) that bypass consensus filtering.}
+    \label{fig:kg_consensus}
+\end{figure*}
+
+\subsection{Qualitative Evaluation}
+
+Table~\ref{tab:qualitative} (Appendix~A) inspects verbatim Beam Search predictions across Part~1, Part~2, and Held-out runs on 10 representative test cases (exact seen matches, noisy gold date swaps in \emph{ComicsCharacter}, UTF-8 preservation in \emph{SportsTeam}, zero-overlap \emph{City} collapse under scratch models, and schema/disambiguation gaps on unseen domains).
+
+\section{Discussion, Ceiling Analysis, and Limitations}
+
+\subsection{Structural Bounds and Entity-Dominant Error Taxonomy}
+
+To estimate what fraction of unseen-domain loss relates to ground-truth schema mismatch vs.\ entity/literal errors, Table~\ref{tab:ceiling} partitions every gold triple in \emph{Film}, \emph{Musical\-Work}, and \emph{Scientist} into mutually exclusive buckets: \textbf{Unseen-Predicate only}, \textbf{Unrecoverable Parenthetical only}, \textbf{Both}, and \textbf{Clean} (seen predicate and no unrecoverable parenthetical). Assuming recall is bounded near zero on structurally blocked triples yields a \textbf{structural recall estimate} $\mathrm{Struct.\ F1} = 2R_{\text{clean}} / (1 + R_{\text{clean}})$ (an approximate structural reference rather than a hard upper bound, since suffixes such as \emph{(film)} can occasionally be guessed):
+
+\begin{table}[t]
+\centering
+\caption{Per-Triple Structural Recall Estimate on Unseen Domains (Ground-Truth XML vs.\ Observed T5-base A100 and Qwen SFT+ES Beam F1)}
+\label{tab:ceiling}
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+\textbf{Unseen Domain (Triples)} & \textbf{Clean} & \textbf{Unp} & \textbf{Par} & \textbf{Both} & \textbf{Struct. R} & \textbf{Struct. F1} & \textbf{T5 F1} & \textbf{Qwen F1} \\
+\midrule
+\texttt{Film} (1,008) & 35.4\% & 38.8\% & 12.8\% & 13.0\% & 0.354 & 0.523 & 0.255 & 0.312 \\
+\texttt{MusicalWork} (1,018) & 23.7\% & 18.9\% & 27.9\% & 29.6\% & 0.237 & 0.383 & 0.058 & 0.046 \\
+\texttt{Scientist} (918) & 86.4\% & 13.6\% & 0.0\% & 0.0\% & 0.864 & 0.927 & 0.487 & 0.443 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Reconciling Table~\ref{tab:diagnostics}'s predicate-dropping diagnostic with Table~\ref{tab:taxonomy}'s automated error taxonomy and counterfactual bounds clarifies how entity and predicate errors interact:
+\begin{itemize}
+    \item \emph{Predicate Dropping Still Leaves Large Entity Residual:} Ignoring all predicate mismatches (\emph{No-Pred}) lifts L4 T5-base Beam F1 from 0.5160 to 0.6137 ($+0.0977$ points) and reproduced A100 Qwen SFT Beam from 0.5040 to 0.5982 ($+0.0942$ points). Thus, across both seq2seq and LLM models, even 100\% accurate predicate naming leaves a $\sim$0.39--0.40 global F1 gap due to entity and literal errors.
+    \item \emph{Entity-Involved Misses Rival Predicate Misses \& \emph{Ent-Oracle (Strip-Par)} Isolates Entity Error:} Table~\ref{tab:taxonomy} reports automated FN rules and full-domain counterfactual bounds on archived A100 \textbf{T5-base (Beam)}. T5-base Beam outperforms original Qwen SFT Beam on \emph{Scientist} (0.4866 vs.\ 0.4357) and \emph{Musical\-Work} (0.0583 vs.\ 0.0440) while trailing on \emph{Film} (0.2548 vs.\ 0.3063), yielding comparable unseen totals (and matching reproduced Qwen SFT Beam: 0.4661, 0.0497, 0.2685). Summing entity-involved vs.\ predicate-involved FN misses in Table~\ref{tab:taxonomy} shows entity misses lead on \emph{Scientist} (59.3\% vs.\ 49.3\% pred-involved) and \emph{Musical\-Work} (74.3\% vs.\ 48.1\% pred-involved), whereas predicate-involved misses lead on \emph{Film} (71.0\% vs.\ 58.5\% entity-involved). Critically, removing parentheticals (\emph{Strip-Par}) lifts \emph{Musical\-Work} from 0.0583 to 0.2222 ($+0.1639$ points), yet \emph{Ent-Oracle (Strip-Par)} still jumps $+0.2469$ points higher to \textbf{0.4691} (vs.\ 0.0928 \emph{Pred-Oracle})---proving genuine entity/literal boundary failures beyond DBpedia disambiguation tags. Note that \emph{Ent-Oracle} (predicate-only F1) remains inherently looser than entity-pair F1, and T5's 32k SentencePiece vocabulary may drop out-of-vocabulary characters before decoding.
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Automated Unseen-Domain FN Taxonomy (100 Random Texts) and Counterfactual Bounds Including Strip-Par on A100 T5-base (Beam)}
+\label{tab:taxonomy}
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrrrrr@{}}
+\toprule
+\textbf{Unseen Domain} & \textbf{Strict} & \textbf{StripPar} & \textbf{Pred-Or.} & \textbf{Ent-Or.} & \textbf{Ent-Or.(SP)} & \textbf{FN} & \textbf{Entity Miss} & \textbf{Seen Pred Conf.} & \textbf{Unseen Alias} & \textbf{Unseen+Ent} & \textbf{Missing Par} & \textbf{Norm} \\
+\midrule
+\texttt{Scientist} & 0.4866 & 0.4933 & \textbf{0.6876} & 0.6614 & 0.6614 & 150 & \textbf{75 (50.0\%)} & 32 (21.3\%) & 28 (18.7\%) & 14 (9.3\%) & 0 (0.0\%) & 1 (0.7\%) \\
+\texttt{Film} & 0.2548 & 0.3457 & \textbf{0.4760} & 0.4236 & 0.4236 & 207 & 33 (15.9\%) & 10 (4.8\%) & 49 (23.7\%) & \textbf{88 (42.5\%)} & 26 (12.6\%) & 1 (0.5\%) \\
+\texttt{MusicalWork} & 0.0583 & 0.2222 & 0.0928 & 0.4686 & \textbf{0.4691} & 237 & 78 (32.9\%) & 9 (3.8\%) & 7 (3.0\%) & \textbf{98 (41.4\%)} & 45 (19.0\%) & 0 (0.0\%) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\subsection{Mechanistic Diagnoses of Ablations and Post-Training Designs}
+
+\begin{enumerate}
+    \item \emph{Why the Held-out Early-Stopping Protocol Failed:} Because Stage~1's proxy categories (\emph{Airport}, \emph{Athlete}, \emph{Monument}) shared 66.5\% predicates with the remaining 13 categories (higher than 48.2\%--51.6\% on \emph{Film}/\emph{Musical\-Work}), Stage~1 predicted an unseen peak at 1.5 epochs whereas on the actual test split, 3.0-epoch SFT outperformed 1.5-epoch SFT on unseen categories (0.2521 vs.\ 0.2438). Combined with a cosine LR-schedule confound (Stage~1 evaluated 1.5 epochs mid-way through a 3-epoch decay, whereas Stage~2 decayed LR to zero at 1.5 epochs), the result is explicitly \textbf{negative for this proxy protocol}, not a general proof against OOD validation.
+
+    \item \emph{Why On-Policy DPO Tracked SFT (and Collapsed Under Underfit SFT):} With only 180 error pairs at batch size 16 over 2 epochs, Standard DPO performed \textbf{$\approx 24$ optimizer steps} ($\text{lr}=10^{-5}$; $\sim$48 steps on Held-out's 378 pairs), making proximity to SFT predictable by design. Furthermore, on our reproduced 3-epoch SFT checkpoint (Epoch-3 loss 0.0086), auditing 2,500 training prompts yielded only 32 error pairs where $y_l$ averaged \textbf{1.22 triples (27.1 tokens)} vs.\ gold $y_w$ averaging \textbf{1.00 triples (23.2 tokens)}---showing that Standard 3-epoch SFT errors on seen train data were actually slightly \emph{longer} than gold rather than truncated. Conversely, on Held-out 1.5-epoch SFT, DPO raised test density from 3.53 to 3.89 triples/text (Greedy) and 3.39 to 3.68 (Beam), collapsing precision ($0.4889 \rightarrow 0.4548$); whether Held-out's 378 mined pairs exhibited shorter $y_l$ remains unverified without saved Held-out pair logs.
+
+    \item \emph{Why ES-bf16 Stalled After SFT vs.\ Bundled Improved Zero-Shot ES:} Quantifying expected per-coordinate random-walk drift $\Delta_j \approx \sqrt{T}\,\alpha/\sqrt{2K}$ revises our earlier quantization diagnosis. For post-SFT ES at Iter~5 ($K=10, \alpha = 2\times 10^{-4}$), $\Delta_j \approx \sqrt{5}\cdot 2\times 10^{-4}/\sqrt{20} = 1.00\times 10^{-4} \approx 0.82\,\mathrm{ULP}_{\text{bf16}}(0.03) > \tfrac{1}{2}\mathrm{ULP}$, while rollout noise $\sigma = 10^{-3} \approx 8.2\,\mathrm{ULP}$ already dithers weights during rollouts. Without saved post-SFT weight logs, this calculation weakens our earlier BF16-freeze hypothesis and points to \textbf{z-score noise amplification on saturated training batches} (rewards 0.94--0.98) as the main culprit. Conversely, in our bundled \textbf{Zero-Shot Improved ES} diagnostic on L4 ($T=60, K=6$, 64 fixed stratified prompts, $\alpha = 5\times 10^{-4}$, hierarchical reward, stochastic rounding), per-coordinate drift scales to $\Delta_j \approx \sqrt{60}\cdot 5\times 10^{-4}/\sqrt{12} \approx 1.12\times 10^{-3} \approx 9.2\,\mathrm{ULP}$ (expected global L2 norm $\|\Delta\theta_{\text{null}}\|_2 \approx 43.93$, comparable to observed 50.25). At $\sim 9\,\mathrm{ULP}$ per coordinate, nearest-even rounding shifts nearly all parameters regardless of stochastic rounding, so \textbf{96.19\% parameter drift does not isolate stochastic rounding} (requiring a $2\times 2$ SR ablation). Disjoint 512-sample Dev tracking rose steadily ($0.2647 \rightarrow 0.3305$ reward; $0.1463 \rightarrow 0.2053$ Dev Strict F1; unparseability $9.18\% \rightarrow 1.95\%$), and on full test (2,155 samples) Greedy Micro-F1 rose from 0.1754 to \textbf{0.2269} (+0.0515 points, 0.2483 Beam) while unparseability dropped 13.5$\times$ ($11.37\% \rightarrow 0.84\%$). Note that if unparseable outputs scored 0, eliminating invalid parses would explain at most $\approx 0.023$ ($\sim$44\%) of the $+0.0515$ gain, leaving closing-tag edits on parseable text vs.\ schema edits pending parseable-only and string-diff decomposition (plus shuffled-reward ES and 64-prompt SFT controls); Improved ES still trails kNN-3 (0.3905, $9.5\times$ faster). An exploratory \emph{3-shot kNN + ES} probe (confounded by a 112-token rollout cap, unparseability $\sim$12\%, no full test run) fluctuated between $0.6800$ and $0.6991$ on 384 seen dev prompts and remains inconclusive.
+\end{enumerate}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.95\textwidth]{es_improved_curves.png}
+    \caption{Bundled Zero-Shot Improved ES diagnostic (60 iterations, fixed 64 stratified prompts, $\alpha=5\times 10^{-4}$, stochastic rounding). Left: fixed-pool population reward and single-seed 512-sample disjoint Dev reward ($0.2647 \rightarrow 0.3305$). Center: Dev Strict Micro-F1 ($0.1463 \rightarrow 0.2053$) and unparseability ($9.18\% \rightarrow 1.95\%$). Right: 96.19\% of bfloat16 weights shift ($\|\theta_{60}-\theta_0\|_2 = 50.25$ vs.\ random-walk null $\sim$43.93; expected $\sim$9 ULP drift per coordinate even without SR).}
+    \label{fig:es_improved}
+\end{figure*}
+
+\subsection{Limitations and Threats to Validity}
+
+To ensure strict scientific transparency, we note what our A100/CPU diagnostics resolved alongside remaining gaps:
+\begin{itemize}
+    \item \emph{Resolved Paired Bootstrap vs.\ Remaining Post-SFT Checkpoints:} Reproducing Qwen SFT alongside T5-base and kNN-3 on A100-80GB resolved paired 745-RDF and 116-component CIs, 19-domain parity (Table~\ref{tab:domains}), DPO 3-epoch length auditing, \emph{Ent-Oracle (Strip-Par)}, RDF-set consensus, and \emph{Artist} bimodal variance. However, post-SFT DPO/ES checkpoints still lack archived JSONLs (leaving their paired CIs unresolved), and Improved ES awaits parseable-only/string-diff decomposition, $2\times 2$ SR, shuffled-reward ES, and 64-prompt SFT controls. All experiments run a single seed (42) aside from multi-run T5/kNN/SFT checks.
+    \item \emph{Pretraining Isolation, Official Script \& Domain Audits:} T5-base vs.\ scratch Pre-LN confounds pretraining with $4.2\times$ parameter count and a 32k vocab, leaving a random-initialized T5-base baseline open. Even with \texttt{nervaluate} installed, the official \texttt{WebNLG-Text-to-triples} script exited with code~1 after XML/BeautifulSoup parser warnings; Part~1 lacks a peak-LR sweep and warmup-free Pre-LN run~\cite{xiong2020}; and manual $\kappa$ review on our exported 50-sample CSV and T5 SentencePiece \texttt{<unk>} counts remain open.
+    \item \emph{Pretraining Overlap \& Cross-Set KG Consensus:} Qwen2.5-1.5B-Instruct's 0.4337 zero-shot F1 on \emph{Celestial\-Body} indicates Wikipedia/DBpedia pretraining overlap. T5-base's utterance consensus jump ($0.2212 \rightarrow 0.5420$ P at $k \ge 3$) drops sharply to 0.2980 recall under distinct RDF-set consensus ($k_{\text{set}} \ge 3$), confirming dependence on WebNLG+ 2020's multi-verbalization and 3.93-set edge-sharing geometry while failing on repeated systematic errors (\emph{Super Capers}).
+\end{itemize}
+
+\section{Conclusion}
+
+We presented an empirical study of Text-to-Triples KG construction on WebNLG+ 2020. On a 51.8M-parameter scratch Transformer, Pre-LN alters initialization gradients ($2.53\times$ encoder L6 attenuation, $3.20\times$ decoder) and accelerates fixed-budget convergence ($0.2076 \rightarrow 0.2676$ Beam Micro-F1), yet trails pretrained T5-base (220M) by $-0.2474$ points. In Track~2, 3-shot kNN lifts Qwen2.5-1.5B-Instruct from 0.1775 to 0.3914 Greedy (745-RDF CI [0.3693, 0.4145]; 116-Component [0.3243, 0.4643]) via format prompting and triple copying (0.7124 seen vs.\ 0.2692 novel). Full paired A100 bootstrap resolves our central model comparison: T5-base Beam (0.5150) and reproduced Qwen LoRA SFT Beam (0.5040) are statistically indistinguishable ($\Delta = +0.0111$, 745-RDF CI [$-0.0085, +0.0314$]; 116-Component [$-0.0568, +0.0808$]), while original Qwen SFT (0.5277) differed cleanly via bimodal \emph{Artist} instability ($0.6796 \rightarrow 0.3202$). Single-seed post-SFT DPO (0.5307) and ES (0.5312) remain unresolved without checkpoint JSONLs, and Held-out early stopping is negative for this proxy protocol ($-0.0261$ points overall). Bundled Zero-Shot Improved ES moves 96.19\% of parameters ($\|\Delta\theta\|_2 = 50.25$, expected under $\sim$9 ULP null drift) and lifts same-run Greedy Micro-F1 from 0.1754 to 0.2269 ($13.5\times$ less unparseable, at most $\sim$44\% from format validity), while saturated z-score variance---not BF16 freezing---explains post-SFT ES stalling. Finally, dropping predicates leaves F1 near $\sim$0.60 across both T5 and Qwen SFT, automated FN taxonomy and \emph{Ent-Oracle (Strip-Par)} (0.4691 vs.\ 0.2222 \emph{Strip-Par} on \emph{Musical\-Work}) show entity/literal fidelity rivals unseen predicates on unseen domains, and KG consensus trades recall for precision differently under utterance ($k \ge 3$: 0.5420 P / 0.5232 R) vs.\ RDF-set ($k_{\text{set}} \ge 3$: 0.4945 P / 0.2980 R) filtering.
+
+\appendices
+\section{Detailed Cardinality, Per-Domain, and Qualitative Results}
+
+\begin{table*}[t]
+\centering
+\caption{Performance Stratified by Ground-Truth Triple Cardinality (With Exact Seen/Unseen Composition per Bucket)}
+\label{tab:cardinality}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Model} & \textbf{1 triple ($n=405$: 135 Seen / 270 Unseen)} & \textbf{2 triples ($n=445$: 272 Seen / 173 Unseen)} & \textbf{$\ge 3$ triples ($n=1,305$: 758 Seen / 547 Unseen)} \\
+ & Micro-F1 / Exact / Unp & Micro-F1 / Exact / Unp & Micro-F1 / Exact / Unp \\
+\midrule
+Post-LN Scratch (Beam) & 0.0303 / 0.0247 / 0.0074 & 0.1639 / 0.0472 / 0.0090 & 0.2301 / 0.0046 / \textbf{0.0000} \\
+Pre-LN Scratch (Beam) & 0.0371 / 0.0420 / 0.0099 & 0.2191 / 0.1258 / \textbf{0.0022} & 0.2955 / 0.0460 / 0.0084 \\
+Qwen Zero-shot (Greedy) & 0.1809 / 0.1827 / 0.0568 & 0.1961 / 0.0404 / 0.0921 & 0.1740 / 0.0100 / 0.1310 \\
+Standard SFT (3.0 ep, Beam) & 0.4399 / 0.4741 / \textbf{0.0000} & 0.5448 / 0.3843 / 0.0067 & 0.5317 / \textbf{0.2284} / 0.0123 \\
+Standard SFT+DPO (Beam) & \textbf{0.4508} / \textbf{0.4840} / 0.0025 & \textbf{0.5495} / \textbf{0.3910} / 0.0067 & 0.5338 / 0.2230 / 0.0138 \\
+Standard SFT+ES (Beam) & 0.4434 / 0.4790 / \textbf{0.0000} & 0.5474 / \textbf{0.3910} / 0.0067 & \textbf{0.5352} / 0.2261 / 0.0123 \\
+Held-out SFT (1.5 ep, Beam) & 0.4462 / 0.4790 / 0.0074 & 0.4928 / 0.3663 / 0.0045 & 0.5072 / 0.2046 / 0.0084 \\
+Held-out SFT+ES (Beam) & 0.4452 / \textbf{0.4840} / 0.0074 & 0.4957 / 0.3596 / 0.0045 & 0.5091 / 0.2038 / 0.0084 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Per-Domain Micro-F1 Comparison Across All 19 WebNLG+ 2020 Test Categories (Beam Search Except Zero-Shot / kNN-3 Greedy)}
+\label{tab:domains}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrrrrrr@{}}
+\toprule
+\textbf{Category} & \textbf{Type ($n$)} & \textbf{Post-LN} & \textbf{Pre-LN} & \textbf{Zero-shot} & \textbf{kNN-3} & \textbf{SFT Repro} & \textbf{SFT Orig.} & \textbf{SFT+DPO} & \textbf{SFT+ES} & \textbf{Held-out SFT} & \textbf{Held-out+ES} \\
+\midrule
+\texttt{Airport} & Seen (111) & 0.2406 & 0.4837 & 0.1721 & 0.6301 & \textbf{0.8748} & 0.8340 & 0.8359 & 0.8340 & 0.8293 & 0.8303 \\
+\texttt{Artist} & Seen (129) & 0.1570 & 0.1864 & 0.1060 & 0.5595 & 0.3202 & 0.6796 & 0.6718 & \textbf{0.7063} & 0.2957 & 0.2991 \\
+\texttt{Astronaut} & Seen (102) & 0.5039 & 0.6003 & 0.3438 & 0.6551 & 0.8903 & \textbf{0.9149} & 0.9084 & 0.9096 & 0.8994 & 0.8994 \\
+\texttt{Athlete} & Seen (68) & 0.3632 & 0.4195 & 0.1870 & 0.5165 & 0.5728 & 0.5660 & 0.5681 & 0.5587 & 0.5742 & \textbf{0.5776} \\
+\texttt{Building} & Seen (53) & 0.6361 & 0.6851 & 0.0529 & 0.5230 & 0.8213 & 0.8316 & \textbf{0.8468} & 0.8401 & 0.8213 & 0.8213 \\
+\texttt{CelestialBody} & Seen (63) & 0.0000 & 0.0000 & 0.4337 & 0.4402 & 0.2768 & 0.2729 & 0.2895 & 0.2946 & 0.4740 & \textbf{0.5147} \\
+\texttt{City} & Seen (104) & 0.0000 & 0.0000 & 0.2253 & 0.2816 & \textbf{0.5201} & 0.5016 & 0.5048 & 0.5016 & 0.4657 & 0.4281 \\
+\texttt{ComicsCharacter} & Seen (35) & 0.5439 & 0.7265 & 0.1719 & 0.4653 & \textbf{0.8889} & 0.8760 & 0.8760 & 0.8760 & 0.8595 & 0.8595 \\
+\texttt{Company} & Seen (93) & 0.6170 & 0.7762 & 0.1705 & 0.6813 & 0.9524 & 0.9598 & 0.9580 & \textbf{0.9617} & 0.9423 & 0.9385 \\
+\texttt{Food} & Seen (51) & 0.5408 & 0.6822 & 0.0228 & 0.3418 & 0.9055 & \textbf{0.9281} & 0.9158 & 0.9241 & 0.9237 & \textbf{0.9281} \\
+\texttt{MeanOfTransportation} & Seen (65) & 0.2342 & 0.2799 & 0.1465 & \textbf{0.4875} & 0.3684 & 0.3693 & 0.3739 & 0.3729 & 0.3689 & 0.3631 \\
+\texttt{Monument} & Seen (53) & 0.7545 & 0.8657 & 0.0312 & 0.6538 & 0.9122 & 0.9526 & 0.9460 & \textbf{0.9548} & 0.9302 & 0.9302 \\
+\texttt{Politician} & Seen (34) & 0.6026 & 0.7319 & 0.4163 & 0.7382 & 0.8703 & 0.8417 & 0.8340 & 0.8417 & 0.8803 & \textbf{0.8851} \\
+\texttt{SportsTeam} & Seen (51) & 0.7084 & 0.7420 & 0.2802 & 0.6276 & 0.9180 & 0.9213 & 0.9107 & 0.9103 & \textbf{0.9273} & \textbf{0.9273} \\
+\texttt{University} & Seen (107) & 0.2503 & 0.3782 & 0.1147 & 0.3588 & 0.7030 & 0.7277 & \textbf{0.7339} & 0.7261 & 0.6841 & 0.6800 \\
+\texttt{WrittenWork} & Seen (46) & 0.0985 & 0.1154 & 0.1347 & 0.2543 & 0.2314 & 0.3478 & 0.3406 & 0.3565 & 0.3262 & \textbf{0.3739} \\
+\midrule
+\texttt{Film} & \textbf{Unseen} (333) & 0.0000 & 0.0000 & 0.1790 & 0.2202 & 0.2685 & 0.3063 & \textbf{0.3203} & 0.3119 & 0.2449 & 0.2523 \\
+\texttt{MusicalWork} & \textbf{Unseen} (355) & 0.0029 & 0.0029 & 0.0351 & 0.0386 & 0.0497 & 0.0440 & 0.0450 & 0.0456 & 0.0606 & \textbf{0.0611} \\
+\texttt{Scientist} & \textbf{Unseen} (302) & 0.0213 & 0.0287 & 0.2781 & 0.3710 & \textbf{0.4661} & 0.4357 & 0.4413 & 0.4430 & 0.4589 & 0.4626 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Qualitative Test Predictions Illustrating Architectural Strengths and Failure Modes}
+\label{tab:qualitative}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{5.5cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Sample (Domain)} & \textbf{Input Excerpt \& Gold Triples} & \textbf{Model Outputs (Verbatim Beam Predictions)} \\
+\midrule
+\textbf{Sample 1} (\emph{Company}, Seen) &
+``The location of Trane is Swords, Dublin.'' \newline
+\textbf{Gold:} \texttt{\{('Trane', 'location', 'Swords, Dublin')\}} &
+\textbf{Post-LN:} adds hallucinated \texttt{('Trane', 'location', 'Ireland')} \newline
+\textbf{Pre-LN \& All SFT/DPO/ES:} Exact match \texttt{\{('Trane', 'location', 'Swords, Dublin')\}} \\
+\midrule
+\textbf{Sample 11} (\emph{Monument}, Seen, 6 triples) &
+``The 11th Mississippi Infantry Monument, built in 2000, is placed in the municipality of Gettysburg in Pennsylvania which is in Adams County, USA... Cumberland county, Pennsylvania is to the north of Adams County.'' \newline
+\textbf{Gold:} 6 triples incl.\ chained \texttt{('Adams County, Pennsylvania', 'hasToItsNorth', 'Cumberland County, Pennsylvania')} &
+\textbf{Post-LN (4/6):} confuses chained spatial predicate (\texttt{hasToItsSoutheast} $\rightarrow$ \texttt{Carroll County, Maryland}) \newline
+\textbf{Pre-LN (5/6):} recovers chained \texttt{hasToItsNorth}, misses \texttt{established}, adds \texttt{state: Pennsylvania} \newline
+\textbf{SFT/DPO/ES (6/6):} \textbf{Exact-Set Match} (6/6 triples exact) \\
+\midrule
+\textbf{Sample 17} (\emph{Airport}, Seen) &
+``Al Asad Airbase is operated by the United States Air Force and has a runway length of 3,990.'' \newline
+\textbf{Gold:} \texttt{runwayLength: 3990.0}, \texttt{operatingOrganisation: United States Air Force} &
+\textbf{Post-LN:} misses \texttt{runwayLength}, hallucinates \texttt{location: Iraq} \newline
+\textbf{Pre-LN:} recovers both + hallucinated \texttt{location: Iraq} \newline
+\textbf{All SFT \& Held-out (2/2):} \textbf{Exact-Set Match} (normalizes \texttt{3,990} $\rightarrow$ \texttt{3990.0}) \\
+\midrule
+\textbf{Sample 8} (\emph{SportsTeam}, Seen, UTF-8) &
+``Agremia\c{c}\~{a}o Sportiva Arapiraquense managed by Vica has 17000 members and play in the Campeonato Brasileiro S\'{e}rie C league which is from Brazil.'' &
+\textbf{Qwen Zero-shot:} \texttt{playsIn} instead of \texttt{league} \newline
+\textbf{All SFT/DPO/ES (4/4):} \textbf{Exact-Set Match} with lossless UTF-8 accents \\
+\midrule
+\textbf{Sample 9} (\emph{ComicsCharacter}, Seen) &
+``Bananaman first aired on the 10th of March, 1983 and was created by Steve Bright. It was broadcast by the BBC.'' \newline
+\textbf{Gold (noisy):} \texttt{firstAired: 1983-10-03} &
+\textbf{Pre-LN:} reproduces \texttt{1983-10-03} (matching noisy gold convention) \newline
+\textbf{SFT/DPO/ES:} converts ``10th of March, 1983'' $\rightarrow$ \texttt{1983-03-10} (penalized by gold DD/MM swap) \\
+\midrule
+\textbf{Sample 2} (\emph{City}, Seen, 0\% subj.) &
+``The Ciudad Ayala city, a part of Morelos with population density and population of 1604.0 and 1,777,539 respectively, has a UTC offset of -6...'' \newline
+\textbf{Gold:} 7 triples incl.\ \texttt{utcOffset: -6} (Unicode minus), \texttt{populationMetro: 1777539} &
+\textbf{Post-LN \& Pre-LN:} off-topic collapse (\texttt{Abilene Regional Airport} / \texttt{Akeem Ayers}) \newline
+\textbf{SFT 3.0 ep:} predicts \texttt{leaderType}, \texttt{areaTotal}, ASCII \texttt{-6}, \texttt{populationTotal: 1777539} \newline
+\textbf{SFT+DPO:} fixes \texttt{populationDensity: 1604.0}, extracts 5/7 right concepts \\
+\midrule
+\textbf{Sample 5} (\emph{Artist}, Seen) &
+``Liselotte Grschebina was born in Karlsruhe and died in Israel. Ethnic groups in Israel include Arabs.'' \newline
+\textbf{Gold:} \texttt{('Israel', 'ethnicGroup', 'Arab citizens of Israel')} &
+\textbf{Standard SFT/DPO/ES (2/3):} exact name \texttt{Liselotte Grschebina} + \texttt{ethnicGroup: Arabs of Israel} \newline
+\textbf{Held-out 1.5 ep:} corrupts name to \texttt{Liselotte Gr\"{a}ber} + hallucinates \texttt{birthPlace: Germany} \\
+\midrule
+\textbf{Sample 6} (\emph{Film}, Unseen) &
+``It's Great to Be Young is a film edited by Max Benedict.'' \newline
+\textbf{Gold:} \texttt{\{("It's Great to Be Young (1956 film)", 'editing', 'Max Benedict')\}} &
+\textbf{SFT/DPO/ES:} \texttt{\{("It's Great to Be Young", 'editor', 'Max Benedict')\}} (correct relation, unseen DBpedia predicate + unstated \texttt{(1956 film)}) \\
+\midrule
+\textbf{Sample 18} (\emph{Scientist}, Unseen) &
+``Lady Anne Monson, an English national and botanist, was born in 1726 on January, 1. She was married to George Monson and lived in India.'' \newline
+\textbf{Gold:} \texttt{nationality: Kingdom of England}, \texttt{professionalField: Botany} &
+\textbf{SFT/DPO:} extracts \texttt{Anne Monson}, \texttt{birthDate: 1726-01-01}, \texttt{spouse: George Monson}, \texttt{residence: India}, \texttt{occupation: Botanist} (uses \texttt{occupation} instead of unseen \texttt{professionalField}) \\
+\midrule
+\textbf{Sample 19} (\emph{MusicalWork}, Unseen) &
+``The album Nord by Year of No Light released on September 6, 2006 with runtime of 58 minutes and 41 seconds is in post-metal and sludge metal genre...'' \newline
+\textbf{Gold:} subject \texttt{Nord (Year of No Light album)}, \texttt{runtime: 58.41} &
+\textbf{Post-LN \& Pre-LN:} off-topic hallucination (\texttt{Lockheed AC-130}, \texttt{Benitoite}) \newline
+\textbf{SFT:} wrong subject \texttt{Year of No Light}, invents \texttt{albumLength}/\texttt{length}, hallucinates \texttt{format: CD} \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\FloatBarrier
+\begin{thebibliography}{19}
+\bibitem{vaswani2017} A. Vaswani, N. Shazeer, N. Parmar, J. Uszkoreit, L. Jones, A. N. Gomez, \L{}ukasz Kaiser, and I. Polosukhin, ``Attention is all you need,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, vol. 30, 2017, pp. 5998--6008.
+\bibitem{xiong2020} R. Xiong, Y. Yang, D. He, K. Zheng, S. Zheng, C. Xing, H. Zhang, Y. Lan, L. Wang, and T. Liu, ``On layer normalization in the transformer architecture,'' in \emph{Proc. International Conference on Machine Learning (ICML)}, 2020, pp. 10524--10533.
+\bibitem{ferreira2020} T. Castro Ferreira, C. Gardent, N. Ilinykh, C. van der Lee, S. Mille, D. Moussallem, and A. Shimorina, ``The 2020 bilingual, bi-directional WebNLG+ shared task: Overview and evaluation results (WebNLG+ 2020),'' in \emph{Proc. 3rd International Workshop on Natural Language Generation from the Semantic Web (WebNLG+)}, 2020, pp. 55--76.
+\bibitem{agarwal2020} O. Agarwal, M. Kale, H. Ge, S. Shakeri, and R. Al-Rfou, ``Machine translation aided bilingual data-to-text generation and semantic parsing,'' in \emph{Proc. 3rd International Workshop on Natural Language Generation from the Semantic Web (WebNLG+)}, 2020, pp. 125--130.
+\bibitem{guo2020} Q. Guo, Z. Jin, N. Dai, X. Qiu, X. Xue, D. Wipf, and Z. Zhang, ``P2: A plan-and-pretrain approach for knowledge graph-to-text generation,'' in \emph{Proc. 3rd International Workshop on Natural Language Generation from the Semantic Web (WebNLG+)}, 2020, pp. 100--106.
+\bibitem{cabot2021} G. Huguet Cabot and R. Navigli, ``REBEL: Relation extraction by end-to-end language generation,'' in \emph{Findings of the Association for Computational Linguistics: EMNLP 2021}, pp. 2370--2381.
+\bibitem{decao2021} N. De Cao, G. Izacard, S. Riedel, and F. Petroni, ``Autoregressive entity retrieval,'' in \emph{Proc. International Conference on Learning Representations (ICLR)}, 2021.
+\bibitem{sennrich2016} R. Sennrich, B. Haddow, and A. Birch, ``Neural machine translation of rare words with subword units,'' in \emph{Proc. 54th Annual Meeting of the Association for Computational Linguistics (ACL)}, 2016, pp. 1715--1725.
+\bibitem{radford2019} A. Radford, J. Wu, R. Child, D. Luan, D. Amodei, and I. Sutskever, ``Language models are unsupervised multitask learners,'' \emph{OpenAI Technical Report}, 2019.
+\bibitem{szegedy2016} C. Szegedy, V. Vanhoucke, S. Ioffe, J. Shlens, and Z. Wojna, ``Rethinking the inception architecture for computer vision,'' in \emph{Proc. IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2016, pp. 2818--2826.
+\bibitem{wu2016} Y. Wu, M. Schuster, Z. Chen, Q. V. Le, M. Norouzi, et al., ``Google's neural machine translation system: Bridging the gap between human and machine translation,'' \emph{arXiv preprint arXiv:1609.08144}, 2016.
+\bibitem{raffel2020} C. Raffel, N. Shazeer, A. Roberts, K. Lee, S. Narang, M. Matena, Y. Zhou, W. Li, and P. J. Liu, ``Exploring the limits of transfer learning with a unified text-to-text transformer,'' \emph{Journal of Machine Learning Research (JMLR)}, vol. 21, no. 140, pp. 1--67, 2020.
+\bibitem{qwen2024} Qwen Team, ``Qwen2.5 technical report,'' \emph{arXiv preprint arXiv:2412.15115}, 2024.
+\bibitem{hu2022} E. J. Hu, Y. Shen, P. Wallis, Z. Allen-Zhu, Y. Li, S. Wang, L. Wang, and W. Chen, ``LoRA: Low-rank adaptation of large language models,'' in \emph{Proc. International Conference on Learning Representations (ICLR)}, 2022.
+\bibitem{liu2022} J. Liu, D. Shen, Y. Zhang, B. Dolan, L. Carin, and W. Chen, ``What makes good in-context examples for GPT-3?'' in \emph{Proc. Deep Learning Inside Out (DeeLIO)}, 2022, pp. 100--114.
+\bibitem{rafailov2023} R. Rafailov, A. Sharma, E. Mitchell, S. Ermon, C. D. Manning, and C. Finn, ``Direct preference optimization: Your language model is secretly a reward model,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, vol. 36, 2023.
+\bibitem{gupta2015} S. Gupta, A. Agrawal, K. Gopalakrishnan, and P. Narayanan, ``Deep learning with limited numerical precision,'' in \emph{Proc. International Conference on Machine Learning (ICML)}, 2015, pp. 1737--1746.
+\bibitem{efron1993} B. Efron and R. J. Tibshirani, \emph{An Introduction to the Bootstrap}. New York, NY, USA: Chapman \& Hall, 1993.
+\bibitem{qiu2025} X. Qiu, Y. Gan, C. F. Hayes, Q. Liang, Y. Xu, R. Dailey, E. Meyerson, B. Hodjat, and R. Miikkulainen, ``Evolution strategies at scale: LLM fine-tuning beyond reinforcement learning,'' \emph{arXiv preprint arXiv:2509.24372}, 2025.
+\end{thebibliography}
+
+\section*{Code Availability}
+The complete source code and reproducible experiment notebooks for both tracks are available on GitHub at \url{https://github.com/Duy1002/Transformer-from-scratch}.
+
+\end{document}
